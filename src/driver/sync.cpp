@@ -2787,6 +2787,7 @@ void Sync::HeadsetReset() {
   grid_ = FrameGrid(grid_quest_);
   grid_logged_.clear();
   waiting_.clear();
+  candidates_.Clear();
 }
 
 void Sync::SetStreamer(const std::string &system) {
@@ -3205,6 +3206,25 @@ void Sync::Use(const Shot &f) {
   double w;
   if (!poses_.At(t, R, p) || !poses_.Speed(t, w)) { spots_.other += nb; TraceSpots(f, "missing_pose", NAN); return; }
   bool still = poses_.Still(t);
+  M3 Rc;
+  V3 tc;
+  bool camera_pose = optics_.Pose(cam, Rc, tc);
+  // each dot followed from frame to frame: a compact dot that comes and goes is a base station's flash, one in view on
+  // nearly every frame is a light. Dim dots count as long as they are compact (a station seen from across the room)
+  std::vector<V3> origins(nb), directions(nb);
+  std::vector<CandidateTracker::Dot> dots;
+  for (const Spot &b : bl) {
+    V3 o, d;
+    bool valid = optics_.Ray(cam, b.x10 / 10.0 - 0.5, b.y10 / 10.0 - 0.5, o, d);
+    size_t i = dots.size();
+    origins[i] = o; directions[i] = d;
+    dots.push_back({R * d, b.npx, b.peak, valid});
+  }
+  std::vector<double> quality = candidates_.Update(
+      cam, t, dots, [&](V3 d) { return camera_pose && optics_.InImage(cam, T(R * Rc) * d, 8); });
+  for (size_t i = 0; i < quality.size(); i++)
+    Rec(processing_pc_, "D candidate id=%llu confidence=%.6f credible=%d", (unsigned long long)ObservationId(cam, f.seq, (int)i),
+        quality[i], quality[i] >= Solver::MIN_CONFIDENCE);
   {  // while SteamVR's headset stands still, do the lamps and windows the cameras see stand still too?
     std::vector<std::pair<double, double>> big;
     for (const Spot &b : bl)
@@ -3221,14 +3241,13 @@ void Sync::Use(const Shot &f) {
     prev = big;
   }
   if (still) { spots_.still += nb; TraceSpots(f, "still_head", w, &R, &p); return; }
-  M3 Rc;
-  V3 tc;
-  if (have_lag && w <= kWmax && optics_.Pose(cam, Rc, tc)) solver_.AddFrame(t, hg, cam, p + R * tc, R * Rc);
-  for (const Spot &b : bl) {
-    int x10 = b.x10, y10 = b.y10, npx = b.npx;
+  if (have_lag && w <= kWmax && camera_pose) solver_.AddFrame(t, hg, cam, p + R * tc, R * Rc);
+  for (size_t bi = 0; bi < bl.size(); bi++) {
+    const Spot &b = bl[bi];
+    int npx = b.npx;
     if (npx > kMaxPx) { spots_.big++; continue; }
-    V3 o, d;
-    if (!optics_.Ray(cam, x10 / 10.0 - 0.5, y10 / 10.0 - 0.5, o, d)) { spots_.other++; continue; }
+    if (!dots[bi].valid) { spots_.other++; continue; }
+    V3 o = origins[bi], d = directions[bi];
     if (have_lag && cfg_.learn_timing) timing_.Record(grid_pc, o, d, hg, cam, b.peak >= kBright);
     if (g_ray_dump) {
       V3 O = p + R * o, D = R * d;
@@ -3236,9 +3255,9 @@ void Sync::Use(const Shot &f) {
               D.y, D.z, p.x, p.y, p.z, w, b.peak);
     }
     if (w > kWmax) { spots_.fast++; continue; }
-    bool bright = b.peak >= kBright;
-    solver_.Add(t, p + R * o, R * d, hg, cam, bright);  // dim ones too: they tell when the room is too light
-    if (bright || solver_.starved()) spots_.used++;
+    bool credible = quality[bi] >= Solver::MIN_CONFIDENCE;  // not how bright it is
+    solver_.Add(t, p + R * o, R * d, hg, cam, credible);  // the others too: they tell when the room is too light
+    if (credible || solver_.starved()) spots_.used++;
     else spots_.dim++;
   }
   TraceSpots(f, nullptr, w, &R, &p);
@@ -3269,7 +3288,7 @@ std::string Sync::Describe(const Spots &a, const Spots &b) {
   part(b.fast - a.fast, "while it turned fast");
   part(b.big - a.big, "lamps or windows");
   part(b.other - a.other, "without a headset pose");
-  part(b.dim - a.dim, "dim, kept for a room too light for the dots to saturate");
+  part(b.dim - a.dim, "steady or large lights, kept for a room with nothing else");
   return Fmt("%ld bright spots, %ld used", n, b.used - a.used) + (why.empty() ? "" : " (" + why + ")");
 }
 
@@ -3604,9 +3623,9 @@ void Sync::CalCollect(double now) {
     cal_msg_ = "Failed: no poses from the chosen devices. Are both tracking?";
     cal_ref_ = cal_tgt_ = -1;
     log_("manual calibration: " + cal_msg_);
-  } else if (now - cal_started_ > 180) {
+  } else if (now - cal_started_ > 300) {
     cal_state_ = 3;
-    cal_msg_ = Fmt("Failed: gave up after 3 minutes with %d of %d samples. Move the devices about more", (int)cal_samples_.size(), manualcal::kSamples);
+    cal_msg_ = Fmt("Failed: gave up after 5 minutes with %d of %d samples. Move the devices about more", (int)cal_samples_.size(), manualcal::kSamples);
     cal_ref_ = cal_tgt_ = -1;
     log_("manual calibration: " + cal_msg_);
   }
@@ -3632,6 +3651,18 @@ void Sync::CalFinish(double now) {
   manualcal::Fit f = manualcal::Calibrate(cal_samples_);
   Rec(now, "D manual_cal_result ok=%d samples=%d yaw_deg=%.6f b=%.6f,%.6f,%.6f m=%.6f,%.6f,%.6f median_m=%.6f p95_m=%.6f max_m=%.6f why=%s",
       f.ok, f.n, f.yaw * kDeg, f.b.x, f.b.y, f.b.z, f.m.x, f.m.y, f.m.z, f.median, f.p95, f.max, JsonString(f.why).c_str());
+  if (!f.ok && f.more) {  // not enough spread to pin the yaw: the least useful go, as many more are collected
+    size_t before = cal_samples_.size();
+    {
+      std::lock_guard<std::mutex> g(cal_m_);
+      manualcal::DropLeastUseful(cal_samples_, manualcal::kRetryDrop);
+    }
+    Rec(now, "D manual_cal_retry dropped=%zu kept=%zu why=%s", before - cal_samples_.size(), cal_samples_.size(),
+        JsonString(f.why).c_str());
+    cal_msg_ = Fmt("Not enough spread to pin the yaw: the %d least useful samples are dropped, collecting %d more. Move further about the room, and turn the devices", manualcal::kRetryDrop, manualcal::kRetryDrop);
+    log_("manual calibration: " + cal_msg_);
+    return;
+  }
   cal_ref_ = cal_tgt_ = -1;
   std::map<std::string, std::pair<V3, M3>> raw;
   {

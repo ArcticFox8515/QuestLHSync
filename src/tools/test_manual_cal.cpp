@@ -21,9 +21,9 @@ static M3 RandomTurn(double spread) {  // a turn about a random axis
 }
 
 // a tracker rigid on a controller, moved about; lighthouse space = headset space turned by -yaw0 and shifted
-static std::vector<Sample> Session(double yaw0, V3 b0, V3 mount, double turn, double noise, bool rigid = true, double reach = 0.6) {
+static std::vector<Sample> Session(double yaw0, V3 b0, V3 mount, double turn, double noise, bool rigid = true, double reach = 0.6, int n = 200) {
   std::vector<Sample> out;
-  for (int i = 0; i < 200; i++) {
+  for (int i = 0; i < n; i++) {
     Sample s;
     s.pc = {U(-reach, reach), 1.2 + U(-reach, reach), U(-reach, reach)};
     s.Rc = RandomTurn(turn);
@@ -51,6 +51,34 @@ int main() {
     f = Calibrate(Session(yaw0, b0, mount, 0.02, 0.003, true, 0.02));
     printf("no movement: %d (%s)\n", f.ok, f.why.c_str());
     assert(!f.ok);
+  }
+  {  // too little spread asks for more samples: the 50 least useful go, 50 more come, until the yaw is pinned
+    std::vector<Sample> have = Session(yaw0, b0, mount, 1.5, 0.003, true, 0.03, kSamples);
+    Fit f = Calibrate(have);
+    printf("narrow: %d more %d (%s)\n", f.ok, f.more, f.why.c_str());
+    assert(!f.ok && f.more);
+    // the ones nearest the middle go
+    std::vector<Sample> mixed = Session(yaw0, b0, mount, 1.5, 0.003, true, 0.5, 100);
+    std::vector<Sample> core = Session(yaw0, b0, mount, 1.5, 0.003, true, 0.02, 50);  // 2 cm about the middle
+    for (Sample &s : core) s.pc.y += 3;  // marked by their height, which doesn't count
+    mixed.insert(mixed.end(), core.begin(), core.end());
+    DropLeastUseful(mixed, 50);
+    assert(mixed.size() == 100);
+    int core_left = 0;
+    for (const Sample &s : mixed) core_left += s.pc.y > 2.5;
+    printf("drop: %d of the 50 central samples left\n", core_left);
+    assert(core_left <= 3);  // the middle goes (a wide sample may happen to lie as near it)
+    int rounds = 0;
+    while (!f.ok && f.more && rounds < 8) {
+      DropLeastUseful(have, kRetryDrop);
+      assert((int)have.size() == kSamples - kRetryDrop);
+      std::vector<Sample> more = Session(yaw0, b0, mount, 1.5, 0.003, true, 0.6, kRetryDrop);  // the user moves about now
+      have.insert(have.end(), more.begin(), more.end());
+      f = Calibrate(have);
+      rounds++;
+      printf("  round %d: ok %d more %d p95 %.1f cm\n", rounds, f.ok, f.more, f.p95 * 100);
+    }
+    assert(f.ok && rounds <= 6 && std::fabs(Wrap(f.yaw - yaw0)) * kDeg < 0.5);
   }
   {  // the novelty gate
     std::vector<Sample> have;

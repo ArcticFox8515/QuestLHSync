@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "candidates.h"
 #include "manual_cal.h"
 #include "mathx.h"
 #include "telemetry.h"
@@ -56,9 +57,10 @@ constexpr double kTimingTurn = 10.0, kTimingSplit = 0.030;  // deg/s, s
 constexpr int kTimingBoot = 200;
 constexpr double kTimingCI = 0.006;  // s
 constexpr int kMaxPx = 400;             // bigger blobs are lamps/windows, not a laser dot
-// blobs this bright: a base station's dot, or a lamp. Dimmer ones (module 1.6 on) are mostly other lights, a few
-// percent station dots: they count only in a room too light for the dots to saturate (Solver::starved), and then in
-// the running fit only within Solver::INLIER of a station
+// blobs this bright: the timing's sightings (Timing::Record). Whether a sighting counts for the alignment is not its
+// brightness (a base station seen from across the room is dim) but CandidateTracker's confidence: a compact dot that
+// comes and goes counts, a large one or one in view on nearly every frame (a lamp, a window) doesn't, except in a room
+// with nothing else (Solver::starved), and then in the running fit only within Solver::INLIER of a station
 constexpr int kBright = 250;
 constexpr int kLampPx = 20;             // blobs this big are steady lights (the frozen-pose check)
 // a camera frame whose head pose hasn't come in yet waits for it this long: a learned timing can put the pose time
@@ -284,6 +286,7 @@ class Solver {
  public:
   static constexpr double GATE = 2.0, INLIER = 0.5, TAU = 60.0, WIN = 300.0, JUMP = 1.0, ACQ_WIN = 60.0;
   static constexpr int ACQ = 12, TIGHT_N = 6;
+  static constexpr double MIN_CONFIDENCE = 0.2;  // a sighting counts as a credible dot at this CandidateTracker confidence
   static constexpr double TIGHT_DEG = 0.2, FSCALE = 0.003;
   static constexpr double SIG_YAW = 0.5 / kDeg, SIG_T = 0.05, SIG_R = 0.1 / kDeg, COND_YAW = 0.1 / kDeg, COND_T = 0.01;
   // the level: a tilt step of the reference frame is fitted with a weak prior (SIG_LEVEL) and kept only when the
@@ -347,7 +350,7 @@ class Solver {
     std::vector<double> T, G;
     std::vector<V3> O, D;
     std::vector<int> C;
-    std::vector<char> B;  // 1: peak >= kBright
+    std::vector<char> B;  // 1: a credible dot (CandidateTracker), not a lamp
     size_t size() const { return T.size(); }
   };
   struct FitR { bool ok = false; X4 x{}; int n = 0; bool cond = false; M3 tilt; double theta = 0; };
@@ -555,6 +558,7 @@ class Sync {
   std::atomic<long> nframes_{0};
   Spots spots_;  // under net_
   std::map<int, std::vector<std::pair<double, double>>> prev_big_;  // under net_: each camera's last steady lights
+  CandidateTracker candidates_;  // under net_: each camera's dots followed from frame to frame (steady ones are lights)
   long img_moved_ = 0, img_still_ = 0;  // under net_: of those, while SteamVR's headset stands still
   // under net_: short frames waiting for their head pose (kPoseWait), in arrival order
   struct Spot { int x10, y10, npx, peak; };

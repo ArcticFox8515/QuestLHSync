@@ -19,7 +19,8 @@
 
 namespace manualcal {
 
-constexpr int kSamples = 200;                      // accepted samples to finish with (SpaceCalibrator: 100 to 500)
+constexpr int kSamples = 300;                      // accepted samples to finish with (SpaceCalibrator: 100 to 500)
+constexpr int kRetryDrop = 50;                     // when the yaw isn't pinned: the least useful this many go, as many more come
 constexpr double kNovelPos = 0.02, kNovelDeg = 5;  // m, deg: a controller pose this close to an accepted one adds nothing
 constexpr double kMaxP95 = 0.06;                   // m: the tracker off its place on the controller, 95th percentile
 constexpr double kYawSpread = 0.01;                // m: the rms error must rise this much with the yaw 5 deg off
@@ -40,6 +41,24 @@ inline bool Novel(const std::vector<Sample> &have, const Sample &s) {
   return true;
 }
 
+// the n samples that say least about the yaw go: the yaw comes from how far the controller travelled about the room,
+// so those nearest the middle of where it was (the horizontal middle) matter least
+inline void DropLeastUseful(std::vector<Sample> &v, size_t n) {
+  if (v.empty() || n == 0) return;
+  V3 m{0, 0, 0};
+  for (const Sample &s : v) m = m + s.pc;
+  m = m * (1.0 / v.size());
+  std::vector<std::pair<double, size_t>> dist;
+  for (size_t i = 0; i < v.size(); i++) dist.push_back({std::hypot(v[i].pc.x - m.x, v[i].pc.z - m.z), i});
+  std::sort(dist.begin(), dist.end());
+  std::vector<char> gone(v.size(), 0);
+  for (size_t i = 0; i < std::min(n, v.size()); i++) gone[dist[i].second] = 1;
+  std::vector<Sample> keep;
+  for (size_t i = 0; i < v.size(); i++)
+    if (!gone[i]) keep.push_back(v[i]);
+  v.swap(keep);
+}
+
 struct Fit {
   bool ok = false;
   std::string why;
@@ -47,6 +66,7 @@ struct Fit {
   V3 b, m;  // p_headset = Ry(yaw) p_lighthouse + b; m: the tracker's place in the controller's frame
   double median = 0, p95 = 0, max = 0;  // m
   int n = 0;
+  bool more = false;  // rejected for want of spread: more, different samples could pin the yaw
 };
 
 namespace detail {
@@ -156,7 +176,7 @@ inline Fit Calibrate(const std::vector<Sample> &all) {
   };
   double r0 = rms(th), rise = std::min(rms(th + 5 * kPi / 180), rms(th - 5 * kPi / 180)) - r0;
   if (!(f.p95 <= kMaxP95)) f.why = "the tracker doesn't stay in one place on the controller (p95 " + std::to_string(f.p95 * 100).substr(0, 4) + " cm)";
-  else if (!(rise >= kYawSpread)) f.why = "the yaw isn't pinned down: move the controller about more, and turn it";
+  else if (!(rise >= kYawSpread)) { f.why = "the yaw isn't pinned down: move the controller about more, and turn it"; f.more = true; }
   else if (norm(f.m) > 1.0) f.why = "the tracker is over a metre from the controller: not on the same hand?";
   else f.ok = true;
   return f;

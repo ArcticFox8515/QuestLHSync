@@ -329,7 +329,7 @@ static void Draw(Canvas &cv, Page &pg, const QlhsStatus &s, bool stale) {
       if (!natives.empty() && !lights.empty()) pg.buttons.push_back({728, y2, 130, 36, CAL_GO, L"Start", true});
       if (s.cal_total > 0) pg.buttons.push_back({868, y2, 180, 36, QLHS_CMD_CAL_CLEAR, L"Clear pinned stations", false});
     }
-    if (s.cal_state != QLHS_CAL_COLLECTING && s.cal_msg[0]) {
+    if (s.cal_msg[0]) {
       calnote = Wide(s.cal_msg);
       calcol = s.cal_state == QLHS_CAL_FAILED ? col::red : s.cal_state == QLHS_CAL_DONE ? col::green : col::dim;
     }
@@ -489,7 +489,7 @@ static QlhsStatus Sample(const char *kind) {
   s.dev[2] = {5, 1, "VIVE Tracker 3.0", "LHR-5D1C32A8"};
   if (!strcmp(kind, "calibrating")) {
     g_cal_ui = true;
-    s.cal_state = QLHS_CAL_COLLECTING; s.cal_accepted = 87; s.cal_target = 200;
+    s.cal_state = QLHS_CAL_COLLECTING; s.cal_accepted = 87; s.cal_target = 300;
   } else if (!strcmp(kind, "calibrated") || !strcmp(kind, "calfailed")) {
     g_cal_ui = true;
     s.cal_total = 3; s.cal_valid = 3; s.cal_active = 1; s.cal_target = 200;

@@ -111,8 +111,10 @@ controllers' and trackers' accelerometers level it as they move about.
 - **Calibrate manually** pins the base stations by a lighthouse device held on a headset-native controller, as
   OpenVR-SpaceCalibrator does with its devices. Strap a tracker to a controller (or hold a lighthouse wand and a
   controller together), press the button, pick the two devices (click a device to cycle through them) and press
-  Start. Move them about the room, turning them, until the bar fills (200 poses that differ from each other by
-  2 cm or 5°). The yaw and shift that keep the tracker closest to its place on the controller are then worked out,
+  Start. Move them about the room, turning them, until the bar fills (300 poses that differ from each other by
+  2 cm or 5°). The yaw and shift that keep the tracker closest to its place on the controller are then worked out
+  (if the poses don't spread enough to pin the yaw, the 50 least useful are dropped and 50 more collected, for up to
+  5 minutes),
   and each base station is pinned where that puts it in the headset's space. The cameras keep finding the stations as
   before, but a station found within 10 cm of its pinned place, or of the place it was first found at, stays pinned;
   found further away, the headset's space moved (a playspace reset) and the pinned place moves with it. A station
