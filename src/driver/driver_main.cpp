@@ -116,6 +116,7 @@ static std::atomic<int> g_hmd{-1};             // the eligible HMD's index
 static std::atomic<bool> g_off{false};         // a wired headset: poses pass untouched
 struct StationPose {
   char serial[32];
+  char model[40];  // for the dashboard's device lists
   int cls;
   std::atomic<int> channel;  // 0 unknown
   std::atomic<uint32_t> seq;
@@ -191,7 +192,15 @@ static bool Apply(uint32_t id, vr::DriverPose_t &p) {
   }
   if (kind != kLighthouse) {
     // controllers SteamVR tracks some other way (a headset's own): what a lighthouse device is compared with
-    if (kind == kOther && g_dev[id].cls == vr::TrackedDeviceClass_Controller) RecordDevicePose(id, p, Xf{}, false, callback_pc);
+    if (kind == kOther && g_dev[id].cls == vr::TrackedDeviceClass_Controller) {
+      RecordDevicePose(id, p, Xf{}, false, callback_pc);
+      if (g_sync && g_sync->CalWants((int)id) && p.poseIsValid && p.deviceIsConnected && p.result == vr::TrackingResult_Running_OK) {
+        double pos[3];  // a manual calibration's headset-native device
+        vr::HmdQuaternion_t q;
+        RawPose(p, pos, q);
+        g_sync->OnCalPose((int)id, callback_pc + p.poseTimeOffset, V3{pos[0], pos[1], pos[2]}, Quat{q.w, q.x, q.y, q.z});
+      }
+    }
     return false;
   }
   StationPose &d = g_dev[id];
@@ -225,6 +234,7 @@ static bool Apply(uint32_t id, vr::DriverPose_t &p) {
     if (std::isfinite(pos[0] + pos[1] + pos[2])) {
       double t = callback_pc + p.poseTimeOffset;
       g_sync->OnBodyPose((int)id, t, V3{pos[0], pos[1], pos[2]});
+      if (g_sync->CalWants((int)id)) g_sync->OnCalPose((int)id, t, V3{pos[0], pos[1], pos[2]}, Quat{q.w, q.x, q.y, q.z});
       if (g_gravity) g_gravity->OnPose((int)id, t, V3{pos[0], pos[1], pos[2]}, Quat{q.w, q.x, q.y, q.z});
     }
   }
@@ -403,7 +413,8 @@ class Provider : public vr::IServerTrackedDeviceProvider {
       vr::ETrackedPropertyError e = vr::TrackedProp_Success;
       int32_t cls = props->GetInt32Property(c, vr::Prop_DeviceClass_Int32, &e);
       std::string serial = GetStr(c, vr::Prop_SerialNumber_String), model = GetStr(c, vr::Prop_ModelNumber_String);
-      Copy(g_dev[i].serial, sizeof g_dev[i].serial, serial);  // all devices, for the recording
+      Copy(g_dev[i].serial, sizeof g_dev[i].serial, serial);  // all devices, for the recording and the dashboard
+      Copy(g_dev[i].model, sizeof g_dev[i].model, model);
       g_dev[i].cls = cls;
       g_sync->Metadata(QpcNow(), "device." + std::to_string(i),
                        Fmt("serial=%s model=%s system=%s class=%d", serial.c_str(), model.c_str(), sys.c_str(), cls));
@@ -663,6 +674,9 @@ class Provider : public vr::IServerTrackedDeviceProvider {
       case QLHS_CMD_RECORD_ON: SetRecording(true); break;
       case QLHS_CMD_RECORD_OFF: SetRecording(false); break;
       case QLHS_CMD_RECALIBRATE: g_sync->ForceRecalibrate(); break;
+      case QLHS_CMD_CAL_START: g_sync->CalStart(g_st->cmd_arg[0], g_st->cmd_arg[1]); break;
+      case QLHS_CMD_CAL_CANCEL: g_sync->CalCancel(); break;
+      case QLHS_CMD_CAL_CLEAR: g_sync->CalClear(); break;
       case QLHS_CMD_BOOKMARK: {  // a mark the user put in the recording (dashboard: lights, a station switched, ...)
         char text[sizeof g_st->bookmark];
         memcpy(text, g_st->bookmark, sizeof text);
@@ -726,6 +740,27 @@ class Provider : public vr::IServerTrackedDeviceProvider {
       for (const auto &d : g_dev)
         if (e.serial == d.serial) { t->st[i].channel = d.channel.load(); break; }
     }
+    int nd = 0;  // the devices a manual calibration can use: headset-native controllers, lighthouse trackers and wands
+    for (uint32_t i = 0; i < vr::k_unMaxTrackedDeviceCount && nd < 12; i++) {
+      int kind = g_kind[i].load(), cls = g_dev[i].cls;
+      bool native = kind == kOther && cls == vr::TrackedDeviceClass_Controller;
+      bool lh = kind == kLighthouse && cls != vr::TrackedDeviceClass_TrackingReference;
+      if ((!native && !lh) || !g_dev[i].serial[0]) continue;
+      t->dev[nd].id = (int)i;
+      t->dev[nd].kind = native ? 2 : 1;
+      Copy(t->dev[nd].name, sizeof t->dev[nd].name, g_dev[i].model);
+      Copy(t->dev[nd].serial, sizeof t->dev[nd].serial, g_dev[i].serial);
+      nd++;
+    }
+    t->ndev = nd;
+    Sync::CalStatus cs = g_sync->GetCal();
+    t->cal_state = cs.state;
+    t->cal_accepted = cs.accepted;
+    t->cal_target = cs.target;
+    t->cal_active = cs.active;
+    t->cal_valid = cs.valid;
+    t->cal_total = cs.total;
+    Copy(t->cal_msg, sizeof t->cal_msg, cs.msg);
     t->locked = s.locked;
     t->cond = s.cond;
     t->yaw_deg = s.has_x ? s.x[0] * kDeg : 0;

@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "manual_cal.h"
 #include "mathx.h"
 #include "telemetry.h"
 
@@ -476,6 +477,21 @@ class Sync {
   // pose timing of this headset, and an automatic reference frame. Call from Tick's thread
   void ForceRecalibrate();
   bool paused() const { return paused_; }
+  // Manual calibration (manual_cal.h): a lighthouse device held on a headset-native device is moved about; the base
+  // stations then stay where that puts them, and lighthouse devices get the transform they give. Worker thread, but
+  // OnCalPose and CalWants: the pose hooks.
+  void CalStart(int ref_dev, int tgt_dev);  // ref_dev: the headset-native device, tgt_dev: the lighthouse one
+  void CalCancel();
+  void CalClear();  // back to the optical alignment, the pinned places dropped
+  bool CalWants(int dev) const { return dev == cal_ref_ || dev == cal_tgt_; }
+  void OnCalPose(int dev, double t, V3 raw, const Quat &q);  // raw: SteamVR's pose of the device
+  struct CalStatus {
+    int state = 0;  // 0 idle, 1 collecting, 2 done, 3 failed
+    int accepted = 0, target = manualcal::kSamples, valid = 0, total = 0;  // samples; pinned stations still valid / of all
+    bool active = false;  // lighthouse devices get the pinned stations' transform
+    std::string msg;
+  };
+  CalStatus GetCal();
   // status
   struct Status {
     bool has_x = false, locked = false, cond = false, timing_learned = false;
@@ -582,6 +598,24 @@ class Sync {
   std::mutex body_m_;
   std::deque<BodyS> body_, body_new_;  // the last ACQ_WIN s; new ones, for the recording
   std::map<int, double> body_last_;
+  // manual calibration
+  struct CalPose { double t; V3 p; Quat q; };
+  std::mutex cal_m_;  // the buffers, between the pose hooks and the worker
+  std::atomic<int> cal_ref_{-1}, cal_tgt_{-1};
+  std::deque<CalPose> cal_ref_buf_, cal_tgt_buf_;
+  int cal_state_ = 0;  // the worker's from here on
+  double cal_started_ = 0;
+  std::vector<manualcal::Sample> cal_samples_;
+  std::string cal_msg_;
+  manualcal::Lock cal_lock_;
+  bool cal_out_ok_ = false, cal_have_applied_ = false;
+  X4 cal_target_{}, cal_applied_{};  // raw lighthouse -> headset: the yaw, then the shift
+  double cal_blend_ = 0, cal_blend_t_ = 0;  // 0: the optical alignment, 1: the pinned stations' (eased over a second)
+  void CalCollect(double now);
+  void CalFinish(double now);
+  void CalStep(const std::map<std::string, std::pair<V3, M3>> &raw, const StepStat &st, double now);
+  void CalReset();
+  std::map<std::string, V3> FoundStations(const std::map<std::string, std::pair<V3, M3>> &raw, const StepStat &st);
   double BodyDist(const X4 &x);
   double BodyMotion(const X4 &x, double &moved);
 

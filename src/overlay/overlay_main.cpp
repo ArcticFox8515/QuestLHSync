@@ -140,6 +140,16 @@ struct Page {
 // while recording: marks put in the recording, to tell afterwards what was done when (the second row of buttons)
 static int g_bookmark_station = 0;
 enum { MARK_LIGHTS_OFF = 100, MARK_LIGHTS_ON, MARK_STATION_OFF, MARK_STATION_ON, MARK_CHECKED, MARK_SELECT_STATION };
+// manual calibration: the second row of buttons while it is open; the picks are counted in the lists of devices
+static bool g_cal_ui = false;
+static int g_cal_ref = 0, g_cal_tgt = 0;
+enum { CAL_TOGGLE = 110, CAL_PICK_REF, CAL_PICK_TGT, CAL_GO };
+static std::vector<const QlhsDevice *> DevicesOf(const QlhsStatus &s, int kind) {
+  std::vector<const QlhsDevice *> v;
+  for (int i = 0; i < s.ndev && i < 12; i++)
+    if (s.dev[i].kind == kind) v.push_back(&s.dev[i]);
+  return v;
+}
 
 static void StateText(const QlhsStatus &s, bool stale, std::wstring &title, std::wstring &sub, uint32_t &color) {
   if (stale) { title = L"Driver not running"; sub = L"The QuestLHSync driver isn't updating. Restart SteamVR."; color = col::red; return; }
@@ -272,12 +282,12 @@ static void Draw(Canvas &cv, Page &pg, const QlhsStatus &s, bool stale) {
   row(x3, top + 236, L"Settling", s.lag_cm > 0.05 ? F(L"%.1f cm to go", s.lag_cm) : has ? L"done" : L"—");
 
   // log
-  int ly = top + ch + 20, lh = 150;
+  int ly = top + ch + 20, lh = 124;
   p.Rect(48, ly, W - 96, lh, col::card, 14);
   p.Text(70, ly + 16, L"LOG", label, col::faint);
   uint32_t n = s.nlog;
   int shown = 0;
-  for (uint32_t i = 0; i < 5 && i < n; i++) {
+  for (uint32_t i = 0; i < 4 && i < n; i++) {
     uint32_t k = n - 1 - i;
     p.Text(70, ly + 44 + 20 * i, Wide(s.log[k % 8]), mono, i == 0 ? col::text : col::dim, 0, W - 150);
     shown++;
@@ -287,13 +297,44 @@ static void Draw(Canvas &cv, Page &pg, const QlhsStatus &s, bool stale) {
   // buttons
   pg.buttons.clear();
   int by = H - 66, bh = 46;
-  pg.buttons.push_back({48, by, 240, bh, s.paused ? QLHS_CMD_RESUME : QLHS_CMD_PAUSE,
+  pg.buttons.push_back({48, by, 210, bh, s.paused ? QLHS_CMD_RESUME : QLHS_CMD_PAUSE,
                         s.paused ? L"Resume corrections" : L"Pause corrections", s.paused != 0});
-  pg.buttons.push_back({304, by, 210, bh, s.recording ? QLHS_CMD_RECORD_OFF : QLHS_CMD_RECORD_ON,
+  pg.buttons.push_back({268, by, 180, bh, s.recording ? QLHS_CMD_RECORD_OFF : QLHS_CMD_RECORD_ON,
                         s.recording ? L"Stop recording" : L"Record session", false});
-  pg.buttons.push_back({530, by, 240, bh, QLHS_CMD_RECALIBRATE, L"Force recalibrate", false});
-  if (s.recording) {
-    int y = H - 114;
+  pg.buttons.push_back({458, by, 210, bh, QLHS_CMD_RECALIBRATE, L"Force recalibrate", false});
+  pg.buttons.push_back({678, by, 210, bh, CAL_TOGGLE, L"Calibrate manually", g_cal_ui});
+  if (s.cal_state == QLHS_CAL_COLLECTING) g_cal_ui = true;
+  int y2 = H - 114;
+  std::wstring calnote;  // under the log: how the manual calibration went, and what it holds now
+  uint32_t calcol = col::dim;
+  if (g_cal_ui) {
+    auto natives = DevicesOf(s, 2), lights = DevicesOf(s, 1);
+    if (s.cal_state == QLHS_CAL_COLLECTING) {
+      int done = std::min(s.cal_accepted, std::max(1, s.cal_target)), total = std::max(1, s.cal_target), bw = 840;
+      p.Rect(48, y2, bw, 36, col::card2, 10);
+      int fw = bw * done / total;
+      if (fw >= 20) p.Rect(48, y2, fw, 36, col::blue, 10);
+      p.Text(48 + bw / 2, y2 + 7, F(L"Collecting %d / %d: move the tracker and the controller together about the room", done, total), small,
+             col::text, 1);
+      pg.buttons.push_back({898, y2, 150, 36, QLHS_CMD_CAL_CANCEL, L"Cancel", false});
+    } else {
+      auto pick = [&](const std::vector<const QlhsDevice *> &v, int &i, const wchar_t *what) {
+        if (v.empty()) return std::wstring(L"no ") + what + L" found";
+        i %= (int)v.size();
+        size_t n = strlen(v[i]->serial);
+        return std::wstring(what) + L": " + Wide(v[i]->name) + L" " + Wide(v[i]->serial + (n > 4 ? n - 4 : 0));
+      };
+      pg.buttons.push_back({48, y2, 330, 36, CAL_PICK_REF, pick(natives, g_cal_ref, L"headset's controller"), false});
+      pg.buttons.push_back({388, y2, 330, 36, CAL_PICK_TGT, pick(lights, g_cal_tgt, L"lighthouse tracker"), false});
+      if (!natives.empty() && !lights.empty()) pg.buttons.push_back({728, y2, 130, 36, CAL_GO, L"Start", true});
+      if (s.cal_total > 0) pg.buttons.push_back({868, y2, 180, 36, QLHS_CMD_CAL_CLEAR, L"Clear pinned stations", false});
+    }
+    if (s.cal_state != QLHS_CAL_COLLECTING && s.cal_msg[0]) {
+      calnote = Wide(s.cal_msg);
+      calcol = s.cal_state == QLHS_CAL_FAILED ? col::red : s.cal_state == QLHS_CAL_DONE ? col::green : col::dim;
+    }
+  } else if (s.recording) {
+    int y = y2;
     pg.buttons.push_back({48, y, 150, 36, MARK_LIGHTS_OFF, L"Lights off", false});
     pg.buttons.push_back({208, y, 150, 36, MARK_LIGHTS_ON, L"Lights on", false});
     if (s.nst > 0) {
@@ -304,6 +345,13 @@ static void Draw(Canvas &cv, Page &pg, const QlhsStatus &s, bool stale) {
     }
     pg.buttons.push_back({948, y, 284, 36, MARK_CHECKED, L"Alignment checked", false});
   }
+  if (s.cal_total > 0 && s.cal_state != QLHS_CAL_COLLECTING) {
+    std::wstring held = F(L"Pinned base stations: %d of %d valid, %s", s.cal_valid, s.cal_total,
+                          s.cal_active ? L"in use" : L"not in use (optical alignment)");
+    calnote = calnote.empty() ? held : calnote + L"   |   " + held;
+    if (calcol == col::dim && s.cal_active) calcol = col::green;
+  }
+  if (!calnote.empty()) p.Text(48, ly + lh + 8, calnote, small, calcol, 0, W - 96);
   for (size_t i = 0; i < pg.buttons.size(); i++) {
     auto &b = pg.buttons[i];
     bool hov = (int)i == pg.hover;
@@ -311,9 +359,9 @@ static void Draw(Canvas &cv, Page &pg, const QlhsStatus &s, bool stale) {
     p.Rect(b.x, b.y, b.w, b.h, fill, 10);
     if (b.cmd == QLHS_CMD_RECORD_OFF) p.Dot(b.x + 26, b.y + bh / 2, 6, col::red);
     p.Text(b.x + b.w / 2 + (b.cmd == QLHS_CMD_RECORD_OFF ? 10 : 0), b.y + (b.h == 36 ? 7 : 11), b.label,
-           b.h == 36 ? small : h2, col::text, 1);
+           b.h == 36 ? small : h2, col::text, 1, b.w - 16);
   }
-  p.Text(W - 48, by + 14, L"Settings: steamvr.vrsettings → driver_questlhsync", small, col::faint, 2);
+  p.Text(W - 48, by + 14, L"steamvr.vrsettings \u2192 driver_questlhsync", small, col::faint, 2);
 }
 
 // 2x2 box filter + BGRX -> RGBA (alpha 255)
@@ -435,6 +483,24 @@ static QlhsStatus Sample(const char *kind) {
   s.st[1].measured = 1; s.st[1].support = 337; s.st[1].last_seen = 6.2; s.st[1].dist = 2.1;
   s.state = QLHS_LOCKED;
   s.locked = 1; s.cond = 1;
+  s.ndev = 3;
+  s.dev[0] = {7, 2, "Touch Plus Left", "773e62fd8be7"};
+  s.dev[1] = {8, 2, "Touch Plus Right", "4fd008bc3fe0"};
+  s.dev[2] = {5, 1, "VIVE Tracker 3.0", "LHR-5D1C32A8"};
+  if (!strcmp(kind, "calibrating")) {
+    g_cal_ui = true;
+    s.cal_state = QLHS_CAL_COLLECTING; s.cal_accepted = 87; s.cal_target = 200;
+  } else if (!strcmp(kind, "calibrated") || !strcmp(kind, "calfailed")) {
+    g_cal_ui = true;
+    s.cal_total = 3; s.cal_valid = 3; s.cal_active = 1; s.cal_target = 200;
+    if (!strcmp(kind, "calibrated")) {
+      s.cal_state = QLHS_CAL_DONE;
+      strcpy(s.cal_msg, "Done: the tracker stays within 3.1 cm (median 1.6) of its place; 3 base stations pinned, 2 found");
+    } else {
+      s.cal_state = QLHS_CAL_FAILED; s.cal_total = 0; s.cal_active = 0;
+      strcpy(s.cal_msg, "Rejected: the tracker doesn't stay in one place on the controller (p95 27.2 cm)");
+    }
+  }
   s.yaw_deg = -5.76; s.t[0] = -1.071; s.t[1] = 2.124; s.t[2] = 2.432;
   s.med_deg = 0.14; s.nfit = 788; s.locked_for = 754; s.lag_cm = 0.3;
   const char *logs[] = {"04:53:10  seeded from saved stations: yaw -5.765 t [-1.0713, 2.1258, 2.4309] miss 0.0 cm",
@@ -476,6 +542,18 @@ static bool ReadStatus(QlhsStatus &out) {
 static void SendCmd(int cmd) {
   if (!g_shm) return;
   if (cmd == MARK_SELECT_STATION) { g_bookmark_station++; return; }
+  if (cmd == CAL_TOGGLE) { g_cal_ui = !g_cal_ui; return; }
+  if (cmd == CAL_PICK_REF) { g_cal_ref++; return; }
+  if (cmd == CAL_PICK_TGT) { g_cal_tgt++; return; }
+  if (cmd == CAL_GO) {  // the driver gets the two devices' ids
+    QlhsStatus s{};
+    if (!ReadStatus(s)) return;
+    auto natives = DevicesOf(s, 2), lights = DevicesOf(s, 1);
+    if (natives.empty() || lights.empty()) return;
+    g_shm->cmd_arg[0] = natives[g_cal_ref % natives.size()]->id;
+    g_shm->cmd_arg[1] = lights[g_cal_tgt % lights.size()]->id;
+    cmd = QLHS_CMD_CAL_START;
+  }
   if (cmd >= MARK_LIGHTS_OFF && cmd <= MARK_CHECKED) {
     QlhsStatus s{};
     if (!ReadStatus(s) || !s.recording) return;

@@ -1,6 +1,6 @@
 @echo off
 rem builds out\qlhs_replay.exe (offline check of the driver's solver on recorded logs) and out\qlhs_nettest.exe
-rem (the driver's network link + solver against src\tools\fake_lhsyncd.py)
+rem (the driver's network link + solver against src\tools\fake_lhsyncd.py), and runs the manual calibration's checks
 setlocal
 set VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe
 for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VS=%%i
@@ -16,3 +16,6 @@ if not exist build\nettest mkdir build\nettest
 cl /nologo /O2 /EHsc /std:c++17 /MT /W3 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /DWIN32_LEAN_AND_MEAN /utf-8 /Fobuild\nettest\ ^
   src\tools\nettest.cpp src\driver\net.cpp src\driver\sync.cpp ws2_32.lib iphlpapi.lib /Fe:out\qlhs_nettest.exe /link /NOLOGO || exit /b 1
 echo built out\qlhs_nettest.exe
+if not exist build\tests mkdir build\tests
+cl /nologo /O2 /EHsc /std:c++17 /MT /W3 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /Fobuild\tests\ src\tools\test_manual_cal.cpp /Fe:out\test_manual_cal.exe /link /NOLOGO || exit /b 1
+out\test_manual_cal.exe || exit /b 1

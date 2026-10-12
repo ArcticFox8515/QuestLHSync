@@ -7,7 +7,7 @@
 #define QLHS_SHM_NAME L"Local\\QuestLHSync"
 #define QLHS_OVERLAY_MUTEX L"Local\\QuestLHSyncOverlay"
 #define QLHS_MAGIC 0x53484C51u  // "QLHS"
-#define QLHS_VERSION 3
+#define QLHS_VERSION 4
 #define QLHS_RELEASE "1.22"  // magisk/build_module.py reads it
 
 enum QlhsState : int32_t {
@@ -32,6 +32,9 @@ enum QlhsCmd : int32_t {
   QLHS_CMD_RECORD_OFF = 5,
   QLHS_CMD_RECALIBRATE = 6,  // drop every learned and saved alignment of this headset and start over
   QLHS_CMD_BOOKMARK = 7,     // while recording: a mark in the recording, its text in QlhsStatus::bookmark
+  QLHS_CMD_CAL_START = 8,    // manual calibration with the headset-native device cmd_arg[0] and the lighthouse one cmd_arg[1]
+  QLHS_CMD_CAL_CANCEL = 9,
+  QLHS_CMD_CAL_CLEAR = 10,   // drop the pinned base stations: back to the optical alignment
 };
 
 #pragma pack(push, 8)
@@ -44,6 +47,16 @@ struct QlhsStation {
   double last_seen;   // s since the cameras last saw it, < 0: not yet
   double dist;        // m from the headset
 };
+
+// a device a manual calibration can use
+struct QlhsDevice {
+  int32_t id;
+  int32_t kind;      // 1: lighthouse (tracker, wand), 2: headset-native controller
+  char name[40];     // its model
+  char serial[32];
+};
+
+enum QlhsCalState : int32_t { QLHS_CAL_IDLE = 0, QLHS_CAL_COLLECTING, QLHS_CAL_DONE, QLHS_CAL_FAILED };
 
 struct QlhsStatus {
   uint32_t magic, version;
@@ -74,8 +87,15 @@ struct QlhsStatus {
   int32_t recording;
   uint32_t nlog;        // messages written so far; log[i % 8]
   char log[8][120];
+  int32_t ndev, cal_state;   // devices below; QlhsCalState
+  int32_t cal_accepted, cal_target;
+  int32_t cal_active;        // 1: lighthouse devices get the pinned base stations' transform
+  int32_t cal_valid, cal_total, pad3;  // pinned stations still valid, of all
+  QlhsDevice dev[12];
+  char cal_msg[160];
   volatile int32_t cmd_seq;  // overlay -> driver
   int32_t cmd;
+  int32_t cmd_arg[2];
   char bookmark[160];  // QLHS_CMD_BOOKMARK's text, written before cmd_seq
 };
 #pragma pack(pop)

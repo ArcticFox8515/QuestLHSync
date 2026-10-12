@@ -2843,6 +2843,7 @@ void Sync::ApplyHeadset() {
   }
   state_path_ = path;
   LoadState();
+  if (!first) CalReset();
   if (!first) ClearAlignment();  // the last headset's sightings and fit mean nothing to this one
   {
     std::lock_guard<std::mutex> g(st_m_);
@@ -2884,6 +2885,7 @@ void Sync::ClearAlignment() {
 
 void Sync::ForceRecalibrate() {
   ClearAlignment();
+  CalReset();  // the pinned stations go with the rest
   quest_.clear();
   seeded_ = true;
   {
@@ -3508,8 +3510,198 @@ static bool Locked(bool has_x, const StepStat &st) {
   return c.size() >= 2 && c[c.size() - 2] >= 10;
 }
 
+// ================================================================ manual calibration (manual_cal.h)
+void Sync::CalReset() {
+  cal_lock_.Clear();
+  cal_state_ = 0;
+  cal_msg_.clear();
+  cal_ref_ = cal_tgt_ = -1;
+  cal_out_ok_ = cal_have_applied_ = false;
+  cal_blend_ = 0;
+  cal_samples_.clear();
+  std::lock_guard<std::mutex> g(cal_m_);
+  cal_ref_buf_.clear();
+  cal_tgt_buf_.clear();
+}
+
+void Sync::CalStart(int ref_dev, int tgt_dev) {
+  {
+    std::lock_guard<std::mutex> g(cal_m_);
+    cal_ref_buf_.clear();
+    cal_tgt_buf_.clear();
+  }
+  cal_samples_.clear();
+  cal_ref_ = ref_dev;
+  cal_tgt_ = tgt_dev;
+  cal_state_ = 1;
+  cal_started_ = last_step_;
+  cal_msg_ = "Move the tracker and the controller held together about the room, turning them";
+  log_(Fmt("manual calibration: started with devices %d (headset) and %d (lighthouse)", ref_dev, tgt_dev));
+  Rec(last_step_, "D manual_cal_start ref=%d tgt=%d samples=%d", ref_dev, tgt_dev, manualcal::kSamples);
+}
+
+void Sync::CalCancel() {
+  if (cal_state_ != 1) return;
+  cal_state_ = 0;
+  cal_ref_ = cal_tgt_ = -1;
+  cal_samples_.clear();
+  cal_msg_ = "Cancelled";
+  log_("manual calibration: cancelled");
+}
+
+void Sync::CalClear() {
+  if (!cal_lock_.active() && cal_state_ == 0) return;
+  CalReset();
+  log_("manual calibration: cleared, back to the optical alignment");
+}
+
+// from the pose hooks, for the two devices only
+void Sync::OnCalPose(int dev, double t, V3 raw, const Quat &q) {
+  bool ref = dev == cal_ref_, tgt = dev == cal_tgt_;
+  if (!ref && !tgt) return;
+  std::lock_guard<std::mutex> g(cal_m_);
+  auto &b = ref ? cal_ref_buf_ : cal_tgt_buf_;
+  b.push_back({t, raw, q});
+  if (b.size() > 4000) b.pop_front();
+}
+
+// Every tick while collecting: each lighthouse pose gets the headset-native device's pose at its moment (between its
+// two neighbours), and is kept when the device is somewhere (or turned some way) no kept sample has it
+void Sync::CalCollect(double now) {
+  if (cal_state_ != 1) return;
+  bool done = false;
+  {
+    std::lock_guard<std::mutex> g(cal_m_);
+    auto &R = cal_ref_buf_;
+    auto &Q = cal_tgt_buf_;
+    while (!Q.empty() && (int)cal_samples_.size() < manualcal::kSamples) {
+      const CalPose s = Q.front();
+      if (R.size() < 2 || s.t > R.back().t) break;  // its device pose isn't in yet
+      Q.pop_front();
+      auto j = std::lower_bound(R.begin(), R.end(), s.t, [](const CalPose &a, double t) { return a.t < t; });
+      if (j == R.begin()) j++;
+      if (j == R.end()) continue;
+      const CalPose &a = *(j - 1), &b = *j;
+      double gap = b.t - a.t;
+      if (gap > 0.05 || gap <= 0) continue;
+      double f = (s.t - a.t) / gap;
+      manualcal::Sample m;
+      m.pt = s.p;
+      m.pc = a.p * (1 - f) + b.p * f;
+      m.Rc = ToM3(Slerp(a.q, b.q, f));
+      if (!manualcal::Novel(cal_samples_, m)) continue;
+      cal_samples_.push_back(m);
+      Rec(now, "D manual_cal_sample n=%zu t=%.9f pt=%.6f,%.6f,%.6f pc=%.6f,%.6f,%.6f qc=%.6f,%.6f,%.6f,%.6f", cal_samples_.size(), s.t,
+          m.pt.x, m.pt.y, m.pt.z, m.pc.x, m.pc.y, m.pc.z, a.q.w, a.q.x, a.q.y, a.q.z);
+    }
+    double cut = Q.empty() ? (R.empty() ? 0 : R.back().t - 1) : std::min(Q.front().t, R.empty() ? 1e300 : R.back().t) - 0.1;
+    while (R.size() > 2 && R[1].t < cut) R.pop_front();
+    done = (int)cal_samples_.size() >= manualcal::kSamples;
+  }
+  if (done) { CalFinish(now); return; }
+  if (cal_samples_.empty() && now - cal_started_ > 8) {
+    cal_state_ = 3;
+    cal_msg_ = "Failed: no poses from the chosen devices. Are both tracking?";
+    cal_ref_ = cal_tgt_ = -1;
+    log_("manual calibration: " + cal_msg_);
+  } else if (now - cal_started_ > 180) {
+    cal_state_ = 3;
+    cal_msg_ = Fmt("Failed: gave up after 3 minutes with %d of %d samples. Move the devices about more", (int)cal_samples_.size(), manualcal::kSamples);
+    cal_ref_ = cal_tgt_ = -1;
+    log_("manual calibration: " + cal_msg_);
+  }
+}
+
+// the optical places of the stations with sightings that fit them: SteamVR's pose through the alignment now
+std::map<std::string, V3> Sync::FoundStations(const std::map<std::string, std::pair<V3, M3>> &raw, const StepStat &st) {
+  std::map<std::string, V3> out;
+  if (!solver_.has_x() || frame_.ok() != 1 || !Locked(solver_.has_x(), st) || !st.cond) return out;
+  X4 x = solver_.x();
+  for (const auto &kv : raw) {
+    auto s = st.per.find(kv.first);
+    if (s == st.per.end() || s->second < manualcal::kFoundSupport) continue;
+    V3 p;
+    M3 R;
+    frame_.Apply(kv.second.first, kv.second.second, p, R);
+    out[kv.first] = Ry(x[0]) * p + V3{x[1], x[2], x[3]};
+  }
+  return out;
+}
+
+void Sync::CalFinish(double now) {
+  manualcal::Fit f = manualcal::Calibrate(cal_samples_);
+  Rec(now, "D manual_cal_result ok=%d samples=%d yaw_deg=%.6f b=%.6f,%.6f,%.6f m=%.6f,%.6f,%.6f median_m=%.6f p95_m=%.6f max_m=%.6f why=%s",
+      f.ok, f.n, f.yaw * kDeg, f.b.x, f.b.y, f.b.z, f.m.x, f.m.y, f.m.z, f.median, f.p95, f.max, JsonString(f.why).c_str());
+  cal_ref_ = cal_tgt_ = -1;
+  std::map<std::string, std::pair<V3, M3>> raw;
+  {
+    std::lock_guard<std::mutex> g(raw_m_);
+    raw = raw_;
+  }
+  cal_samples_.clear();
+  if (!f.ok) {
+    cal_state_ = 3;
+    cal_msg_ = "Rejected: " + f.why;
+    log_("manual calibration: " + cal_msg_);
+    return;
+  }
+  std::map<std::string, V3> r;
+  for (const auto &kv : raw) r[kv.first] = kv.second.first;
+  std::map<std::string, V3> found = FoundStations(raw, last_st_);
+  cal_lock_.Begin(f.yaw, f.b, r, found);
+  cal_state_ = 2;
+  cal_msg_ = Fmt("Done: the tracker stays within %.1f cm (median %.1f) of its place; %d base stations pinned, %d found",
+                 f.p95 * 100, f.median * 100, (int)r.size(), (int)found.size());
+  log_(Fmt("manual calibration: yaw %+.2f deg, mount %.1f cm; ", f.yaw * kDeg, norm(f.m) * 100) + cal_msg_);
+  CalStep(raw, last_st_, now);
+}
+
+// Once a second: the pinned stations against what the cameras find, and the transform they give
+void Sync::CalStep(const std::map<std::string, std::pair<V3, M3>> &raw, const StepStat &st, double now) {
+  if (!cal_lock_.active()) { cal_out_ok_ = false; return; }
+  std::map<std::string, V3> r;
+  for (const auto &kv : raw) r[kv.first] = kv.second.first;
+  std::map<std::string, V3> found = FoundStations(raw, st);
+  std::map<std::string, std::string> action;
+  cal_lock_.Update(r, found, log_, [&](const std::string &s, const char *what, V3, double, double) { action[s] = what; });
+  double yaw = 0;
+  V3 b;
+  int used = 0;
+  bool ok = cal_lock_.Output(r, yaw, b, &used);
+  if (ok != cal_out_ok_)
+    log_(ok ? Fmt("manual calibration: %d pinned base stations place the lighthouse devices", used)
+            : "manual calibration: fewer than two pinned base stations are valid: back to the optical alignment");
+  cal_out_ok_ = ok;
+  if (ok) cal_target_ = {yaw, b.x, b.y, b.z};
+  if (!recording_) return;
+  for (const auto &kv : cal_lock_.st) {
+    const manualcal::Station &s = kv.second;
+    auto f = found.find(kv.first);
+    V3 p = f != found.end() ? f->second : V3{NAN, NAN, NAN};
+    Rec(now, "D manual_cal_station serial=%s present=%d valid=%d found=%d action=%s found_p=%.6f,%.6f,%.6f ideal=%.6f,%.6f,%.6f f0=%.6f,%.6f,%.6f d_ideal=%.6f d_f0=%.6f",
+        kv.first.c_str(), r.count(kv.first) != 0, s.valid, f != found.end(), action.count(kv.first) ? action[kv.first].c_str() : "-",
+        p.x, p.y, p.z, s.ideal.x, s.ideal.y, s.ideal.z, s.f0.x, s.f0.y, s.f0.z, f != found.end() ? norm(p - s.ideal) : NAN,
+        f != found.end() && s.has_f0 ? norm(p - s.f0) : NAN);
+  }
+  Rec(now, "D manual_cal_output active=%d stations=%d yaw_deg=%.6f b=%.6f,%.6f,%.6f blend=%.3f", ok, used, yaw * kDeg, b.x, b.y, b.z, cal_blend_);
+}
+
+Sync::CalStatus Sync::GetCal() {
+  CalStatus s;
+  s.state = cal_state_;
+  {
+    std::lock_guard<std::mutex> g(cal_m_);
+    s.accepted = (int)cal_samples_.size();
+  }
+  s.active = cal_out_ok_;
+  s.total = (int)cal_lock_.st.size();
+  for (const auto &kv : cal_lock_.st) s.valid += kv.second.valid;
+  s.msg = cal_msg_;
+  return s;
+}
 Transform Sync::Tick(double now) {
   ApplyHeadset();
+  CalCollect(now);
   if (now - last_step_ >= 1.0) {
     last_step_ = now;
     int b = poses_.brk_id();
@@ -3637,6 +3829,7 @@ Transform Sync::Tick(double now) {
       last_st_ = st;
       has_last_st_ = true;
     }
+    CalStep(raw, st, now);
     // not acquired: what became of the cameras' bright spots, after a minute and then every 5
     if (Locked(solver_.has_x(), st)) sum_t_ = -1;
     else {
@@ -3727,11 +3920,7 @@ Transform Sync::Tick(double now) {
     }
   }
   // slew toward the solution, faster while the head turns or walks (kSlew*), jump if far (acquisition)
-  Transform out;
-  if (!solver_.has_x()) return out;
-  X4 x = solver_.x();
-  if (!have_applied_) { applied_ = x; have_applied_ = true; }
-  else if (!paused_) {
+  auto slew = [&](X4 &applied, const X4 &x) {
     V3 h{0, 1.5, 0};
     double th, w = 0, v = 0;
     if (poses_.Latest(h, &th)) {
@@ -3740,21 +3929,49 @@ Transform Sync::Tick(double now) {
       if (!poses_.Speed(th, w)) w = 0;
       if (poses_.At(th - 0.1, R0, p0)) v = norm(h - p0) / 0.1;
     }
-    X4 dx = {Wrap(x[0] - applied_[0]), x[1] - applied_[1], x[2] - applied_[2], x[3] - applied_[3]};
-    V3 at{applied_[1], applied_[2], applied_[3]};
+    X4 dx = {Wrap(x[0] - applied[0]), x[1] - applied[1], x[2] - applied[2], x[3] - applied[3]};
+    V3 at{applied[1], applied[2], applied[3]};
     double d = norm(Ry(dx[0]) * (h - at) + at + V3{dx[1], dx[2], dx[3]} - h);
-    if (d > kJumpApply) applied_ = x;
+    if (d > kJumpApply) applied = x;
     else if (d > 1e-6) {
       double s = std::min(1.0, (kSlewStill + kSlewTurn * w + kSlewWalk * v) * 0.05 / d);
-      for (int i = 0; i < 4; i++) applied_[i] += dx[i] * s;
+      for (int i = 0; i < 4; i++) applied[i] += dx[i] * s;
+    }
+  };
+  Transform out;
+  const bool optical = solver_.has_x();
+  X4 x = solver_.x();
+  if (optical) {
+    if (!have_applied_) { applied_ = x; have_applied_ = true; }
+    else if (!paused_) slew(applied_, x);
+    M3 C; V3 tc;
+    frame_.Rotation(C, tc);
+    M3 R = Ry(applied_[0]);
+    out.active = true;
+    out.q = ToQuat(R * C);
+    out.t = R * tc + V3{applied_[1], applied_[2], applied_[3]};
+  }
+  // the pinned stations' transform (manual calibration), eased in and out over a second
+  {
+    double dt = std::min(0.2, std::max(0.0, now - cal_blend_t_));
+    cal_blend_t_ = now;
+    double want = cal_out_ok_ ? 1 : 0;
+    cal_blend_ = cal_blend_ < want ? std::min(want, cal_blend_ + dt) : std::max(want, cal_blend_ - dt);
+    if (cal_out_ok_) {
+      if (!cal_have_applied_) { cal_applied_ = cal_target_; cal_have_applied_ = true; }
+      else if (!paused_) slew(cal_applied_, cal_target_);
+    } else if (cal_blend_ <= 0) {
+      cal_have_applied_ = false;
+    }
+    if (cal_blend_ > 0 && cal_have_applied_) {
+      Quat qm = ToQuat(Ry(cal_applied_[0]));
+      V3 tm{cal_applied_[1], cal_applied_[2], cal_applied_[3]};
+      if (!optical || cal_blend_ >= 1) { out.q = qm; out.t = tm; }
+      else { out.q = Slerp(out.q, qm, cal_blend_); out.t = out.t * (1 - cal_blend_) + tm * cal_blend_; }
+      out.active = true;
     }
   }
-  M3 C; V3 tc;
-  frame_.Rotation(C, tc);
-  M3 R = Ry(applied_[0]);
-  out.active = true;
-  out.q = ToQuat(R * C);
-  out.t = R * tc + V3{applied_[1], applied_[2], applied_[3]};
+  if (!optical) return out;
   if (recording_ && now - last_transform_trace_ >= 1) {
     last_transform_trace_ = now;
     Rec(now, "D transform q=%.9f,%.9f,%.9f,%.9f t=%.9f,%.9f,%.9f solved=%.9f,%.9f,%.9f,%.9f applied=%.9f,%.9f,%.9f,%.9f paused=%d shared_up=%d tilt_deg=%.9f",

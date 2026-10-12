@@ -107,7 +107,20 @@ controllers' and trackers' accelerometers level it as they move about.
   (`stations.json`: pinned again from SteamVR's base stations, its level found
   again). Lighthouse devices go back to SteamVR's own places until the cameras
   have found the base stations again. A reference frame you measured yourself
-  stays.
+  stays. It also drops a manual calibration.
+- **Calibrate manually** pins the base stations by a lighthouse device held on a headset-native controller, as
+  OpenVR-SpaceCalibrator does with its devices. Strap a tracker to a controller (or hold a lighthouse wand and a
+  controller together), press the button, pick the two devices (click a device to cycle through them) and press
+  Start. Move them about the room, turning them, until the bar fills (200 poses that differ from each other by
+  2 cm or 5°). The yaw and shift that keep the tracker closest to its place on the controller are then worked out,
+  and each base station is pinned where that puts it in the headset's space. The cameras keep finding the stations as
+  before, but a station found within 10 cm of its pinned place, or of the place it was first found at, stays pinned;
+  found further away, the headset's space moved (a playspace reset) and the pinned place moves with it. A station
+  SteamVR itself moves (its distance to the other stations changes by over 3 cm) is dropped for good. Lighthouse
+  devices are placed by the pinned stations as long as two are valid, otherwise by the optical alignment. A
+  calibration that doesn't hold the tracker within 6 cm of its place on the controller is refused. Nothing is saved
+  over a restart: a headset has no lasting playspace. Run it again, or press Clear pinned stations or Force
+  recalibrate, to drop it.
 
 What a headset's cameras have seen is kept per headset, in
 `%LOCALAPPDATA%\QuestLHSync\headsets\<model>-<id>\state.json` (the id is a hash
@@ -141,6 +154,8 @@ The `D` records:
   transform applied).
 - `lock_quality`, `lock_station`, `layout`, `transform`, `timing`: once a second, whether the fit holds and how well, per
   station support, the reference frame, the transform the lighthouse devices get, and the pose timing estimate.
+- `manual_cal_*`: a manual calibration's every accepted sample, its result, and once a second each pinned station
+  (found place, pinned place, the place it was first found at, whether it held or moved) and the transform it gives.
 - `history_*`, `solver_*`, `clock*`, `camera_calibration`, `initial`, `config`, `reference_initial`, `state_snapshot`: the
   state at the start, so that a recording begun mid-session is still readable (30 s of head poses, the sightings and
   camera poses the solver keeps).
