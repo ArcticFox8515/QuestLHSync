@@ -1,0 +1,647 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>QuestLHSync recording viewer</title>
+<style>
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; height: 100%; background: #12151b; color: #d8dde6; font: 14px/1.4 Segoe UI, system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  #bar { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; padding: 10px 14px; background: #1b2029; border-bottom: 1px solid #2a3140; }
+  #bar label { color: #8e99ad; font-size: 12px; margin-right: 4px; }
+  button, select { background: #2a3345; color: #e6ebf5; border: 1px solid #3a4560; border-radius: 6px; padding: 6px 12px; font: inherit; }
+  button:hover:not(:disabled) { background: #36435c; cursor: pointer; }
+  button:disabled, select:disabled { opacity: .45; }
+  button.primary { background: #2f6fed; border-color: #2f6fed; }
+  button.primary:hover:not(:disabled) { background: #4682ff; }
+  #status { color: #8e99ad; font-size: 12px; margin-left: auto; max-width: 40%; text-align: right; }
+  #stage { position: relative; flex: 1; min-height: 0; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #legend { position: absolute; left: 12px; top: 12px; background: #1b2029cc; border: 1px solid #2a3140; border-radius: 8px; padding: 8px 12px; font-size: 13px; }
+  #legend div { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+  #legend i { width: 18px; height: 3px; border-radius: 2px; display: inline-block; }
+  #legend input { margin: 0; }
+  #hud { position: absolute; right: 12px; top: 12px; background: #1b2029cc; border: 1px solid #2a3140; border-radius: 8px; padding: 8px 12px; font: 12px/1.5 Consolas, monospace; white-space: pre; }
+  #hint { position: absolute; left: 12px; bottom: 8px; color: #6c778b; font-size: 12px; }
+  #empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #6c778b; font-size: 16px; pointer-events: none; text-align: center; }
+  #timebar { padding: 6px 14px 12px; background: #1b2029; border-top: 1px solid #2a3140; }
+  #sliderrow { display: flex; align-items: center; gap: 12px; }
+  #slidewrap { position: relative; flex: 1; height: 54px; }
+  #slider { accent-color: #2f6fed; position: absolute; left: 0; right: 0; bottom: 4px; width: 100%; margin: 0; }
+  .mark { position: absolute; bottom: 26px; transform: translateX(-50%); cursor: pointer; text-align: center; }
+  .mark b { display: block; width: 2px; height: 16px; margin: 0 auto; background: #ffb454; }
+  .mark span { display: block; font-size: 11px; color: #ffb454; white-space: nowrap; background: #1b2029; padding: 0 4px; border-radius: 3px; }
+  .band { position: absolute; bottom: 22px; height: 4px; border-radius: 2px; background: #c77dff; opacity: .8; }
+  #fitbox { position: absolute; left: 12px; bottom: 30px; background: #1b2029cc; border: 1px solid #2a3140; border-radius: 8px; padding: 8px 12px; font: 12px/1.5 Consolas, monospace; white-space: pre; }
+  #tlabel { font: 13px Consolas, monospace; min-width: 150px; text-align: right; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <button id="load">Load recording…</button>
+  <input id="file" type="file" accept=".txt,text/plain" hidden>
+  <span><label for="native">Headset-native device</label><select id="native" disabled></select></span>
+  <span><label for="lh">Lighthouse device</label><select id="lh" disabled></select></span>
+  <button id="build" class="primary" disabled>Build visualization</button>
+  <span id="status">Load a recording (a qlhs-*.txt from %LOCALAPPDATA%\QuestLHSync\recordings).</span>
+</div>
+<div id="stage">
+  <canvas id="cv"></canvas>
+  <div id="empty">No visualization yet.<br>Load a recording, pick two devices, press Build.</div>
+  <div id="legend" hidden></div>
+  <div id="hud" hidden></div>
+  <div id="fitbox" hidden></div>
+  <div id="hint">drag: rotate &nbsp; right-drag / shift-drag: pan &nbsp; wheel: zoom &nbsp; double-click: fit</div>
+</div>
+<div id="timebar">
+  <div id="sliderrow">
+    <button id="play" disabled>Play</button>
+    <div id="slidewrap"><input id="slider" type="range" min="0" max="1" step="0.001" value="0" disabled></div>
+    <div id="tlabel">t = –</div>
+  </div>
+</div>
+
+<script>
+"use strict";
+// ---------------------------------------------------------------- reading the recording
+// Only what the view needs is kept: device_pose, raw_station and transform records, bookmarks (M) and device names (J).
+const $ = id => document.getElementById(id);
+const D = { devices: new Map(), names: new Map(), stations: new Map(), transforms: [], marks: [], t0: null, name: "" };
+
+function kv(line, from) {
+  const o = {};
+  let i = from;
+  const n = line.length;
+  while (i < n) {
+    let j = line.indexOf(" ", i);
+    if (j < 0) j = n;
+    const e = line.indexOf("=", i);
+    if (e > 0 && e < j) o[line.slice(i, e)] = line.slice(e + 1, j);
+    i = j + 1;
+  }
+  return o;
+}
+const vec = (s, k) => { const a = s.split(","); const r = new Array(k); for (let i = 0; i < k; i++) r[i] = +a[i]; return r; };
+
+function addDevicePose(v) {
+  if (v.valid !== "1" || v.connected !== "1" || v.result !== "200") return;
+  const id = +v.dev;
+  let d = D.devices.get(id);
+  if (!d) {
+    d = { id, serial: v.serial, cls: +v.class, kind: +v.kind, t: [], raw: [], out: [], oq: [], applied: [], xq: [], xt: [] };
+    D.devices.set(id, d);
+  }
+  d.t.push(+v.sample_t);
+  d.raw.push(...vec(v.raw_p, 3));
+  d.out.push(...vec(v.out_p, 3));
+  d.oq.push(...vec(v.out_q, 4));
+  d.applied.push(v.applied === "1" ? 1 : 0);
+  d.xq.push(...vec(v.xf_q, 4));
+  d.xt.push(...vec(v.xf_t, 3));
+}
+
+function line(l) {
+  const a = l.indexOf(" ");
+  if (a < 0) return;
+  const stamp = +l.slice(0, a) / 1e9;
+  if (D.t0 === null) D.t0 = stamp;
+  const k = l[a + 1];
+  if (k === "D") {
+    if (l.startsWith("device_pose ", a + 3)) addDevicePose(kv(l, a + 15));
+    else if (l.startsWith("raw_station ", a + 3)) {
+      const v = kv(l, a + 15);
+      let s = D.stations.get(v.serial);
+      if (!s) D.stations.set(v.serial, s = { serial: v.serial, t: [], p: [] });
+      s.t.push(stamp);
+      s.p.push(...vec(v.p, 3));
+    } else if (l.startsWith("transform ", a + 3)) {
+      const v = kv(l, a + 13);
+      D.transforms.push({ t: stamp, q: vec(v.q, 4), tr: vec(v.t, 3) });
+    }
+  } else if (k === "M") {
+    try { D.marks.push({ t: stamp, text: JSON.parse(l.slice(a + 3)) }); } catch (e) {}
+  } else if (k === "J" && l.startsWith("device.", a + 3)) {
+    const sp = l.indexOf(" ", a + 3);
+    try {
+      const info = JSON.parse(l.slice(sp + 1));
+      const m = /model=(.*?) system=/.exec(info);
+      D.names.set(+l.slice(a + 3 + 7, sp), m ? m[1] : "");
+    } catch (e) {}
+  }
+}
+
+async function readFile(file, progress) {
+  Object.assign(D, { devices: new Map(), names: new Map(), stations: new Map(), transforms: [], marks: [], t0: null, name: file.name });
+  const reader = file.stream().getReader();
+  const dec = new TextDecoder();
+  let tail = "", done = 0, last = 0;
+  for (;;) {
+    const { value, done: end } = await reader.read();
+    if (end) break;
+    done += value.length;
+    const text = tail + dec.decode(value, { stream: true });
+    let from = 0, nl;
+    while ((nl = text.indexOf("\n", from)) >= 0) {
+      if (nl > from) line(text.slice(from, nl));
+      from = nl + 1;
+    }
+    tail = text.slice(from);
+    if (performance.now() - last > 100) {  // let the page breathe
+      last = performance.now();
+      progress(done / file.size);
+      await new Promise(r => setTimeout(r));
+    }
+  }
+  if (tail.trim()) line(tail.trim());
+  finish();
+}
+
+function finish() {
+  for (const d of D.devices.values()) {  // monotone time per device
+    let ok = true;
+    for (let i = 1; i < d.t.length; i++) if (d.t[i] < d.t[i - 1]) { ok = false; break; }
+    if (ok) continue;
+    const ord = d.t.map((_, i) => i).sort((x, y) => d.t[x] - d.t[y]);
+    const pick = (arr, w) => { const o = []; for (const i of ord) for (let c = 0; c < w; c++) o.push(arr[i * w + c]); return o; };
+    d.t = ord.map(i => d.t[i]); d.raw = pick(d.raw, 3); d.out = pick(d.out, 3); d.oq = pick(d.oq, 4); d.applied = ord.map(i => d.applied[i]);
+    d.xq = pick(d.xq, 4); d.xt = pick(d.xt, 3);
+  }
+  D.transforms.sort((a, b) => a.t - b.t);
+  D.marks.sort((a, b) => a.t - b.t);
+  for (const s of D.stations.values()) {  // raw stations are 1 Hz and already in time order, but be sure
+    const ord = s.t.map((_, i) => i).sort((x, y) => s.t[x] - s.t[y]);
+    s.p = ord.flatMap(i => s.p.slice(i * 3, i * 3 + 3)); s.t = ord.map(i => s.t[i]);
+  }
+}
+
+// ---------------------------------------------------------------- maths
+const rotate = (q, p) => {  // q = [w,x,y,z]
+  const [w, x, y, z] = q;
+  const cx = y * p[2] - z * p[1], cy = z * p[0] - x * p[2], cz = x * p[1] - y * p[0];
+  const dx = y * cz - z * cy, dy = z * cx - x * cz, dz = x * cy - y * cx;
+  return [p[0] + 2 * (w * cx + dx), p[1] + 2 * (w * cy + dy), p[2] + 2 * (w * cz + dz)];
+};
+function upper(t, T) {  // first index with T[i] > t
+  let lo = 0, hi = T.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (T[m] <= t) lo = m + 1; else hi = m; }
+  return lo;
+}
+function at(T, A, w, t) {  // linear interpolation of an array of w-vectors, held at the ends
+  if (!T.length) return null;
+  const j = upper(t, T);
+  if (j === 0) return A.slice(0, w);
+  if (j >= T.length) return A.slice((T.length - 1) * w, T.length * w);
+  const f = (t - T[j - 1]) / (T[j] - T[j - 1]), r = new Array(w);
+  for (let c = 0; c < w; c++) r[c] = A[(j - 1) * w + c] * (1 - f) + A[j * w + c] * f;
+  return r;
+}
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const len = a => Math.hypot(a[0], a[1], a[2]);
+
+// ---------------------------------------------------------------- the view
+const V = { built: false, native: null, lh: null, t: 0, tmin: 0, tmax: 1, yaw: 0.6, pitch: 0.45, dist: 6, target: [0, 1, 0],
+            layers: { native: true, aligned: true, raw: true, ideal: true, stations: true, rawStations: true, idealStations: true, trail: false },
+            playing: false, fit: null, ideal: null };
+const COL = { native: "#4aa3ff", aligned: "#46d37b", raw: "#ffa043", station: "#ffd84a", rawStation: "#b88a3a", ideal: "#c77dff", idealStation: "#ff7ad9" };
+const cv = $("cv"), ctx = cv.getContext("2d");
+
+function lines(d, which) {
+  return { T: d.t, P: which === "raw" ? d.raw : d.out };
+}
+
+function xformAt(t) {  // the transform applied to lighthouse devices at t: raw lighthouse -> headset space
+  const d = V.lh;
+  const j = upper(t, d.t);
+  for (let i = Math.min(Math.max(j - 1, 0), d.t.length - 1), n = 0; n < 200 && i >= 0; i--, n++)
+    if (d.applied[i]) return { q: d.xq.slice(i * 4, i * 4 + 4), t: d.xt.slice(i * 3, i * 3 + 3) };
+  const k = upper(t, D.transforms.map(x => x.t)) - 1;  // before it was applied or not recorded per pose: the 1 Hz record
+  if (k >= 0) return { q: D.transforms[k].q, t: D.transforms[k].tr };
+  return null;
+}
+
+function stationsAt(t) {
+  const x = xformAt(t), out = [];
+  for (const s of D.stations.values()) {
+    const j = upper(t, s.t) - 1;
+    const raw = s.p.slice(Math.max(j, 0) * 3, Math.max(j, 0) * 3 + 3);
+    if (raw.length < 3) continue;
+    let p = null;
+    if (x) { const r = rotate(x.q, raw); p = [r[0] + x.t[0], r[1] + x.t[1], r[2] + x.t[2]]; }
+    const ideal = V.fit && V.fit.ok ? idealMap(raw) : null;
+    out.push({ serial: s.serial, raw, p, ideal });
+  }
+  return out;
+}
+
+function state(t) {
+  const abs = t + D.t0;
+  const n = at(V.native.t, V.native.out, 3, abs), a = at(V.lh.t, V.lh.out, 3, abs), r = at(V.lh.t, V.lh.raw, 3, abs);
+  const i = V.fit && V.fit.ok && r ? idealMap(r) : null;
+  return { n, a, r, i, stations: stationsAt(abs) };
+}
+
+// ---------------------------------------------------------------- the ideal alignment
+// The yaw and shift that would have put the tracker closest to where it sits on the native device, over the slice after
+// the first alignment_checked bookmark (the whole recording without one):
+//     Ry(yaw) * tracker_lighthouse + b = native + R_native * m
+// with m the tracker's fixed, unknown place in the native device's frame. Scale stays 1, tilt stays as it is. Soft-L1
+// loss with a 1 cm scale (iteratively reweighted), like the experimental branch's paired registration; no time lag.
+const Ry = (th, p) => { const c = Math.cos(th), s = Math.sin(th); return [c * p[0] + s * p[2], p[1], -s * p[0] + c * p[2]]; };
+const matOf = ([w, x, y, z]) => [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
+                                 2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
+                                 2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)];
+const idealMap = p => { const r = Ry(V.fit.yaw, p); return [r[0] + V.fit.b[0], r[1] + V.fit.b[1], r[2] + V.fit.b[2]]; };
+const quantile = (a, q) => { const s = Float64Array.from(a).sort(); return s.length ? s[Math.min(s.length - 1, Math.floor(q * s.length))] : NaN; };
+
+function pairsIn(from, to) {  // the tracker's poses with the native device's pose at the same moments
+  const n = V.native, l = V.lh, P = { n: 0, t: [], pt: [], po: [], pc: [], R: [] };
+  for (let i = 0; i < l.t.length; i++) {
+    const t = l.t[i];
+    if (t < from || t > to) continue;
+    const j = upper(t, n.t);
+    if (j === 0 || j >= n.t.length || n.t[j] - n.t[j - 1] > 0.05) continue;
+    const f = (t - n.t[j - 1]) / (n.t[j] - n.t[j - 1]);
+    let q0 = n.oq.slice((j - 1) * 4, j * 4), q1 = n.oq.slice(j * 4, j * 4 + 4);
+    if (q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3] < 0) q1 = q1.map(x => -x);
+    let q = q0.map((x, c) => x * (1 - f) + q1[c] * f);
+    const ql = Math.hypot(...q);
+    q = q.map(x => x / ql);
+    P.t.push(t);
+    P.pt.push(l.raw[i * 3], l.raw[i * 3 + 1], l.raw[i * 3 + 2]);
+    P.po.push(l.out[i * 3], l.out[i * 3 + 1], l.out[i * 3 + 2]);
+    for (let c = 0; c < 3; c++) P.pc.push(n.out[(j - 1) * 3 + c] * (1 - f) + n.out[j * 3 + c] * f);
+    P.R.push(...matOf(q));
+    P.n++;
+  }
+  return P;
+}
+
+function solveYaw(S, W, th) {  // for one yaw: the best shift and mount place (weighted least squares), and its cost
+  const N = new Float64Array(36), r = new Float64Array(6), a = new Float64Array(6);
+  let yy = 0;
+  for (let i = 0; i < S.n; i++) {
+    const q = Ry(th, [S.pt[i * 3], S.pt[i * 3 + 1], S.pt[i * 3 + 2]]);
+    for (let k = 0; k < 3; k++) {
+      const w = W[i * 3 + k], y = S.pc[i * 3 + k] - q[k];
+      a[0] = a[1] = a[2] = 0; a[k] = 1;
+      a[3] = -S.R[i * 9 + k * 3]; a[4] = -S.R[i * 9 + k * 3 + 1]; a[5] = -S.R[i * 9 + k * 3 + 2];
+      for (let u = 0; u < 6; u++) {
+        if (!a[u]) continue;
+        r[u] += w * a[u] * y;
+        for (let v = 0; v < 6; v++) N[u * 6 + v] += w * a[u] * a[v];
+      }
+      yy += w * y * y;
+    }
+  }
+  const M = [], x = Array.from(r);
+  for (let u = 0; u < 6; u++) { M.push(Array.from(N.subarray(u * 6, u * 6 + 6))); M[u][u] += 1e-9; }
+  for (let u = 0; u < 6; u++) {  // Gaussian elimination with pivoting
+    let p = u;
+    for (let v = u + 1; v < 6; v++) if (Math.abs(M[v][u]) > Math.abs(M[p][u])) p = v;
+    [M[u], M[p]] = [M[p], M[u]]; [x[u], x[p]] = [x[p], x[u]];
+    for (let v = u + 1; v < 6; v++) {
+      const f = M[v][u] / M[u][u];
+      for (let w = u; w < 6; w++) M[v][w] -= f * M[u][w];
+      x[v] -= f * x[u];
+    }
+  }
+  for (let u = 5; u >= 0; u--) {
+    for (let w = u + 1; w < 6; w++) x[u] -= M[u][w] * x[w];
+    x[u] /= M[u][u];
+  }
+  let cost = yy;
+  for (let u = 0; u < 6; u++) cost -= x[u] * r[u];
+  return { b: x.slice(0, 3), m: x.slice(3, 6), cost };
+}
+
+function fitIdeal() {
+  const mark = D.marks.find(m => /alignment_checked/.test(m.text));
+  const from = mark ? mark.t : -Infinity, to = V.lh.t[V.lh.t.length - 1];
+  const all = pairsIn(from, to);
+  const res = { ok: false, from: mark ? mark.t - D.t0 : V.tmin, to: to - D.t0, bookmark: !!mark, n: all.n };
+  if (all.n < 60) { res.why = "too few samples where both devices have poses"; return res; }
+  const step = Math.max(1, Math.ceil(all.n / 1500)), S = { n: 0, pt: [], pc: [], R: [] };
+  for (let i = 0; i < all.n; i += step) {
+    S.n++;
+    S.pt.push(...all.pt.slice(i * 3, i * 3 + 3)); S.pc.push(...all.pc.slice(i * 3, i * 3 + 3)); S.R.push(...all.R.slice(i * 9, i * 9 + 9));
+  }
+  let W = new Float64Array(S.n * 3).fill(1), th = 0, best = Infinity;
+  for (let a = -Math.PI; a < Math.PI; a += Math.PI / 180) {  // the first time: every yaw
+    const c = solveYaw(S, W, a).cost;
+    if (c < best) { best = c; th = a; }
+  }
+  let sol;
+  for (let iter = 0; iter < 12; iter++) {
+    let lo = th - Math.PI / 60, hi = th + Math.PI / 60;  // golden section within 3 deg
+    const g = (Math.sqrt(5) - 1) / 2;
+    let x1 = hi - g * (hi - lo), x2 = lo + g * (hi - lo), f1 = solveYaw(S, W, x1).cost, f2 = solveYaw(S, W, x2).cost;
+    for (let k = 0; k < 40; k++) {
+      if (f1 < f2) { hi = x2; x2 = x1; f2 = f1; x1 = hi - g * (hi - lo); f1 = solveYaw(S, W, x1).cost; }
+      else { lo = x1; x1 = x2; f1 = f2; x2 = lo + g * (hi - lo); f2 = solveYaw(S, W, x2).cost; }
+    }
+    th = (lo + hi) / 2;
+    sol = solveYaw(S, W, th);
+    for (let i = 0; i < S.n; i++) {  // soft-L1 weights from the residuals, in cm
+      const q = Ry(th, [S.pt[i * 3], S.pt[i * 3 + 1], S.pt[i * 3 + 2]]);
+      for (let k = 0; k < 3; k++) {
+        let e = q[k] + sol.b[k] - S.pc[i * 3 + k];
+        for (let c = 0; c < 3; c++) e -= S.R[i * 9 + k * 3 + c] * sol.m[c];
+        W[i * 3 + k] = 1 / Math.sqrt(1 + (e * 100) ** 2);
+      }
+    }
+  }
+  // what the slice looks like under the ideal alignment and under the applied one (cm, tracker off its place on the device)
+  const ideal = [], applied = [], rel = [[], [], []];
+  for (let i = 0; i < all.n; i++) {
+    const R = all.R.slice(i * 9, i * 9 + 9);
+    for (let c = 0; c < 3; c++) rel[c].push(R[c] * (all.po[i * 3] - all.pc[i * 3]) + R[3 + c] * (all.po[i * 3 + 1] - all.pc[i * 3 + 1]) + R[6 + c] * (all.po[i * 3 + 2] - all.pc[i * 3 + 2]));
+  }
+  const ma = [quantile(rel[0], .5), quantile(rel[1], .5), quantile(rel[2], .5)];  // applied: the tracker's median place
+  for (let i = 0; i < all.n; i++) {
+    const R = all.R.slice(i * 9, i * 9 + 9), q = Ry(th, all.pt.slice(i * 3, i * 3 + 3));
+    let ei = 0, ea = 0;
+    for (let k = 0; k < 3; k++) {
+      const mi = R[k * 3] * sol.m[0] + R[k * 3 + 1] * sol.m[1] + R[k * 3 + 2] * sol.m[2];
+      const ma_ = R[k * 3] * ma[0] + R[k * 3 + 1] * ma[1] + R[k * 3 + 2] * ma[2];
+      ei += (q[k] + sol.b[k] - all.pc[i * 3 + k] - mi) ** 2;
+      ea += (all.po[i * 3 + k] - all.pc[i * 3 + k] - ma_) ** 2;
+    }
+    ideal.push(Math.sqrt(ei) * 100); applied.push(Math.sqrt(ea) * 100);
+  }
+  const stats = a => ({ median: quantile(a, .5), p95: quantile(a, .95), max: Math.max(...a) });
+  Object.assign(res, { ok: true, yaw: th, b: sol.b, m: sol.m, ma, ideal: stats(ideal), applied: stats(applied) });
+  // against the alignment the driver applied in the middle of the slice
+  const mid = (all.t[0] + all.t[all.n - 1]) / 2, x = xformNear(mid);
+  if (x) {
+    const cen = [0, 1, 2].map(c => all.pt.filter((_, i) => i % 3 === c).reduce((s, v) => s + v, 0) / all.n);
+    const a0 = rotate(x.q, [1, 0, 0]), a2 = rotate(x.q, [0, 0, 1]), ya = Math.atan2(a2[0] - a0[2], a0[0] + a2[2]);
+    const pa = rotate(x.q, cen).map((v, c) => v + x.t[c]), pi = Ry(th, cen).map((v, c) => v + sol.b[c]);
+    res.dyaw = ((th - ya + Math.PI * 3) % (Math.PI * 2) - Math.PI) * 180 / Math.PI;
+    res.dshift = len(sub(pi, pa)) * 100;
+  }
+  return res;
+}
+
+function xformNear(t) {  // the transform applied to the tracker at the sample nearest t
+  const d = V.lh, j = Math.min(d.t.length - 1, Math.max(0, upper(t, d.t) - 1));
+  for (let i = j, n = 0; i >= 0 && n < 400; i--, n++)
+    if (d.applied[i]) return { q: d.xq.slice(i * 4, i * 4 + 4), t: d.xt.slice(i * 3, i * 3 + 3) };
+  return null;
+}
+
+function fitText() {
+  const f = V.fit;
+  const span = `${f.from.toFixed(1)} – ${f.to.toFixed(1)} s${f.bookmark ? " (after alignment_checked)" : " (no bookmark: all)"}`;
+  if (!f.ok) return `Ideal alignment: ${span}\n${f.why}`;
+  const deg = f.yaw * 180 / Math.PI, cm = a => a.map(v => (v * 100).toFixed(1)).join(", ");
+  const row = (n, s) => `  ${n} ${s.median.toFixed(1).padStart(5)} ${s.p95.toFixed(1).padStart(5)} ${s.max.toFixed(1).padStart(5)}`;
+  return [`Ideal alignment, fit on ${span}, ${f.n} poses`,
+    `yaw ${deg.toFixed(2)}°  shift ${f.b.map(v => v.toFixed(3)).join(" ")} m  scale 1`,
+    `tracker on the native device: ${cm(f.m)} cm (${(len(f.m) * 100).toFixed(1)})`,
+    `tracker off its place, cm      median   p95   max`,
+    row("applied alignment ", f.applied), row("ideal alignment   ", f.ideal),
+    f.dyaw === undefined ? "" : `ideal vs applied: yaw ${f.dyaw >= 0 ? "+" : ""}${f.dyaw.toFixed(2)}°, tracker moves ${f.dshift.toFixed(1)} cm`].join("\n");
+}
+function fit() {
+  const pts = [];
+  for (const [d, k] of [[V.native, "out"], [V.lh, "out"], [V.lh, "raw"]]) {
+    const step = Math.max(1, Math.floor(d.t.length / 400));
+    for (let i = 0; i < d.t.length; i += step) pts.push([d[k][i * 3], d[k][i * 3 + 1], d[k][i * 3 + 2]]);
+  }
+  if (!pts.length) return;
+  const lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9];
+  for (const p of pts) for (let c = 0; c < 3; c++) { lo[c] = Math.min(lo[c], p[c]); hi[c] = Math.max(hi[c], p[c]); }
+  V.target = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2];
+  V.dist = Math.max(2, len(sub(hi, lo)) * 1.2);
+}
+
+function camera() {
+  const cp = Math.cos(V.pitch), sp = Math.sin(V.pitch);
+  const pos = [V.target[0] + V.dist * cp * Math.sin(V.yaw), V.target[1] + V.dist * sp, V.target[2] + V.dist * cp * Math.cos(V.yaw)];
+  const f = sub(V.target, pos), fl = len(f), F = [f[0] / fl, f[1] / fl, f[2] / fl];
+  const rl = Math.hypot(F[0], F[2]), R = [-F[2] / rl, 0, F[0] / rl];  // right = F x up, up = (0, 1, 0)
+  const U = [R[1] * F[2] - R[2] * F[1], R[2] * F[0] - R[0] * F[2], R[0] * F[1] - R[1] * F[0]];
+  return { pos, F, R, U };
+}
+
+function project(cam, p, W, H) {
+  const dx = p[0] - cam.pos[0], dy = p[1] - cam.pos[1], dz = p[2] - cam.pos[2];
+  const z = dx * cam.F[0] + dy * cam.F[1] + dz * cam.F[2];
+  if (z < 0.05) return null;
+  const x = dx * cam.R[0] + dy * cam.R[1] + dz * cam.R[2];
+  const y = dx * cam.U[0] + dy * cam.U[1] + dz * cam.U[2];
+  const f = Math.min(W, H) * 1.1;
+  return [W / 2 + x / z * f, H / 2 - y / z * f, z];
+}
+
+function polyline(cam, W, H, P, count, color, width) {
+  ctx.strokeStyle = color; ctx.lineWidth = width; ctx.beginPath();
+  let pen = false;
+  const step = Math.max(1, Math.floor(count / 30000));
+  for (let i = 0; i < count; i += step) {
+    const s = project(cam, [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]], W, H);
+    if (!s) { pen = false; continue; }
+    if (pen) ctx.lineTo(s[0], s[1]); else { ctx.moveTo(s[0], s[1]); pen = true; }
+  }
+  ctx.stroke();
+}
+
+function dot(cam, W, H, p, color, r, label, ring) {
+  const s = project(cam, p, W, H);
+  if (!s) return null;
+  const rr = Math.max(3, Math.min(14, r * 6 / Math.sqrt(s[2])));
+  ctx.beginPath(); ctx.arc(s[0], s[1], rr, 0, 7);
+  if (ring) { ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.stroke(); }
+  else { ctx.fillStyle = color; ctx.fill(); ctx.strokeStyle = "#0b0d12"; ctx.lineWidth = 1.5; ctx.stroke(); }
+  if (label) { ctx.fillStyle = color; ctx.font = "12px Segoe UI, sans-serif"; ctx.fillText(label, s[0] + rr + 4, s[1] + 4); }
+  return s;
+}
+
+function draw() {
+  const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  if (!V.built) return;
+  const cam = camera();
+  // floor grid (y = 0) around the data, 0.5 m
+  ctx.strokeStyle = "#232a38"; ctx.lineWidth = 1; ctx.beginPath();
+  const g0 = Math.floor((V.target[0] - V.dist) * 2) / 2, g1 = Math.ceil((V.target[0] + V.dist) * 2) / 2;
+  const h0 = Math.floor((V.target[2] - V.dist) * 2) / 2, h1 = Math.ceil((V.target[2] + V.dist) * 2) / 2;
+  for (let x = g0; x <= g1; x += 0.5) {
+    const a = project(cam, [x, 0, h0], W, H), b = project(cam, [x, 0, h1], W, H);
+    if (a && b) { ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); }
+  }
+  for (let z = h0; z <= h1; z += 0.5) {
+    const a = project(cam, [g0, 0, z], W, H), b = project(cam, [g1, 0, z], W, H);
+    if (a && b) { ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); }
+  }
+  ctx.stroke();
+  for (const [v, c] of [[[0.5, 0, 0], "#e5534b"], [[0, 0.5, 0], "#46d37b"], [[0, 0, 0.5], "#4aa3ff"]]) {
+    const a = project(cam, [0, 0, 0], W, H), b = project(cam, v, W, H);
+    if (a && b) { ctx.strokeStyle = c; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); }
+  }
+  const abs = V.t + D.t0;
+  const upTo = d => V.layers.trail ? upper(abs, d.t) : d.t.length;
+  if (V.layers.native) polyline(cam, W, H, V.native.out, upTo(V.native), COL.native + "cc", 1.6);
+  if (V.layers.aligned) polyline(cam, W, H, V.lh.out, upTo(V.lh), COL.aligned + "cc", 1.6);
+  if (V.layers.raw) polyline(cam, W, H, V.lh.raw, upTo(V.lh), COL.raw + "99", 1.3);
+  if (V.layers.ideal && V.ideal) polyline(cam, W, H, V.ideal, upTo(V.lh), COL.ideal + "cc", 1.6);
+  const s = state(V.t);
+  if (V.layers.stations) for (const st of s.stations) if (st.p) dot(cam, W, H, st.p, COL.station, 1.6, st.serial.slice(-4), false);
+  if (V.layers.idealStations) for (const st of s.stations) if (st.ideal) dot(cam, W, H, st.ideal, COL.idealStation, 1.6, st.serial.slice(-4) + " (ideal)", false);
+  if (V.layers.rawStations) for (const st of s.stations) dot(cam, W, H, st.raw, COL.rawStation, 1.6, st.serial.slice(-4) + " (lighthouse space)", true);
+  if (V.layers.native && V.layers.aligned && s.n && s.a) {
+    const a = project(cam, s.n, W, H), b = project(cam, s.a, W, H);
+    if (a && b) { ctx.strokeStyle = "#ffffff88"; ctx.setLineDash([4, 4]); ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); ctx.setLineDash([]); }
+  }
+  if (V.layers.native && s.n) dot(cam, W, H, s.n, COL.native, 1.5, "native", false);
+  if (V.layers.aligned && s.a) dot(cam, W, H, s.a, COL.aligned, 1.5, "tracker (aligned)", false);
+  if (V.layers.raw && s.r) dot(cam, W, H, s.r, COL.raw, 1.5, "tracker (lighthouse)", false);
+  if (V.layers.ideal && s.i) dot(cam, W, H, s.i, COL.ideal, 1.5, "tracker (ideal)", false);
+  hud(s);
+}
+
+function fmt(p) { return p ? p.map(v => v.toFixed(3).padStart(7)).join(" ") : "–"; }
+function hud(s) {
+  const lines = [`t = ${V.t.toFixed(2)} s`,
+    `native    ${fmt(s.n)}`, `aligned   ${fmt(s.a)}`, `ideal     ${fmt(s.i)}`, `lighthouse ${fmt(s.r)}`];
+  if (s.n && s.a) lines.push(`native–aligned distance ${(len(sub(s.n, s.a)) * 100).toFixed(1)} cm`);
+  if (s.n && s.i) lines.push(`native–ideal distance   ${(len(sub(s.n, s.i)) * 100).toFixed(1)} cm`);
+  const x = s.stations.filter(q => q.p);
+  lines.push(x.length ? "stations (headset space):" : "stations: no transform recorded");
+  for (const q of x) lines.push(`  ${q.serial.slice(-8)} ${fmt(q.p)}`);
+  $("hud").textContent = lines.join("\n");
+  $("tlabel").textContent = `t = ${V.t.toFixed(2)} s`;
+}
+
+// ---------------------------------------------------------------- controls
+let raf = 0;
+const redraw = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; draw(); }); };
+
+function label(d, id) {
+  const m = D.names.get(id);
+  return `${id}: ${m || "device"} (${d.serial || "?"}, ${d.t.length} poses)`;
+}
+
+function fillDevices() {
+  const nat = $("native"), lh = $("lh");
+  nat.innerHTML = lh.innerHTML = "";
+  for (const d of [...D.devices.values()].sort((a, b) => a.id - b.id)) {
+    const o = new Option(label(d, d.id), d.id);
+    if (d.kind === 2 || d.kind === 3) nat.add(o);
+    else if (d.kind === 1 && d.cls !== 4) lh.add(o);
+  }
+  const left = [...nat.options].find(o => /left/i.test(o.text));
+  if (left) nat.value = left.value;
+  nat.disabled = lh.disabled = !nat.options.length || !lh.options.length;
+  $("build").disabled = nat.disabled;
+}
+
+function build() {
+  V.native = D.devices.get(+$("native").value);
+  V.lh = D.devices.get(+$("lh").value);
+  V.tmin = Math.max(0, Math.min(V.native.t[0], V.lh.t[0]) - D.t0);
+  V.tmax = Math.max(V.native.t[V.native.t.length - 1], V.lh.t[V.lh.t.length - 1]) - D.t0;
+  V.fit = fitIdeal();
+  V.ideal = null;
+  if (V.fit.ok) { V.ideal = new Float64Array(V.lh.raw.length); for (let i = 0; i < V.lh.t.length; i++) V.ideal.set(idealMap(V.lh.raw.slice(i * 3, i * 3 + 3)), i * 3); }
+  $("fitbox").textContent = fitText(); $("fitbox").hidden = false;
+  V.t = V.tmin; V.built = true; V.playing = false; $("play").textContent = "Play";
+  const sl = $("slider");
+  sl.min = V.tmin; sl.max = V.tmax; sl.value = V.tmin; sl.disabled = false; $("play").disabled = false;
+  marks(); fit(); legend();
+  $("empty").hidden = true; $("hud").hidden = false; $("legend").hidden = false;
+  draw();
+}
+
+function marks() {
+  for (const e of document.querySelectorAll(".mark, .band")) e.remove();
+  const wrap = $("slidewrap"), span = V.tmax - V.tmin;
+  if (V.fit && V.fit.ok) {  // the slice the ideal alignment is fitted on
+    const b = document.createElement("div"), f0 = Math.max(0, (V.fit.from - V.tmin) / span), f1 = Math.min(1, (V.fit.to - V.tmin) / span);
+    b.className = "band";
+    b.style.left = `calc(8px + (100% - 16px) * ${f0})`; b.style.width = `calc((100% - 16px) * ${Math.max(0, f1 - f0)})`;
+    b.title = "the slice the ideal alignment is fitted on";
+    wrap.appendChild(b);
+  }
+  D.marks.forEach((m, i) => {
+    const t = m.t - D.t0;
+    if (t < V.tmin - 1 || t > V.tmax + 1) return;
+    const e = document.createElement("div");
+    e.className = "mark";
+    e.style.left = `calc(8px + (100% - 16px) * ${Math.min(1, Math.max(0, (t - V.tmin) / span))})`;  // the slider thumb is 16 px wide
+    e.style.bottom = (24 + (i % 2) * 16) + "px";
+    e.title = `${m.text} at ${t.toFixed(1)} s`;
+    e.innerHTML = `<span>${m.text.replace(/</g, "&lt;")}</span><b></b>`;
+    e.onclick = () => seek(t);
+    wrap.appendChild(e);
+  });
+}
+
+function legend() {
+  const rows = [["native", COL.native, "native device"], ["aligned", COL.aligned, "tracker, aligned (what the app returns)"],
+                ["raw", COL.raw, "tracker, lighthouse coordinates"], ["ideal", COL.ideal, "tracker, ideal alignment"], ["idealStations", COL.idealStation, "base stations, ideal alignment"], ["stations", COL.station, "base stations, headset space"],
+                ["rawStations", COL.rawStation, "base stations, lighthouse space"], ["trail", "#888", "draw only up to t"]];
+  $("legend").innerHTML = rows.map(([k, c, t]) => `<div><input type="checkbox" data-k="${k}" ${V.layers[k] ? "checked" : ""}><i style="background:${c}"></i>${t}</div>`).join("");
+  for (const e of $("legend").querySelectorAll("input")) e.onchange = () => { V.layers[e.dataset.k] = e.checked; redraw(); };
+}
+
+function seek(t) { V.t = Math.min(V.tmax, Math.max(V.tmin, t)); $("slider").value = V.t; redraw(); }
+
+$("load").onclick = () => $("file").click();
+$("file").onchange = async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  V.built = false; $("build").disabled = $("native").disabled = $("lh").disabled = true; $("slider").disabled = $("play").disabled = true;
+  $("empty").hidden = false; $("hud").hidden = $("legend").hidden = $("fitbox").hidden = true;
+  const t0 = performance.now();
+  try {
+    await readFile(f, p => { $("status").textContent = `Reading ${f.name}: ${(p * 100).toFixed(0)}%`; });
+  } catch (err) { $("status").textContent = "Couldn't read the file: " + err; return; }
+  const poses = [...D.devices.values()].reduce((n, d) => n + d.t.length, 0);
+  $("status").textContent = `${f.name}: ${poses} device poses, ${D.marks.length} bookmark(s), ${D.stations.size} base station(s), read in ${((performance.now() - t0) / 1000).toFixed(1)} s`;
+  fillDevices();
+  if ($("build").disabled) $("status").textContent += ". The recording has no device_pose records for both kinds of device (record with 1.22 or later)";
+};
+$("build").onclick = build;
+$("slider").oninput = e => { V.playing = false; $("play").textContent = "Play"; V.t = +e.target.value; redraw(); };
+$("play").onclick = () => {
+  V.playing = !V.playing; $("play").textContent = V.playing ? "Pause" : "Play";
+  if (!V.playing) return;
+  if (V.t >= V.tmax - 0.01) V.t = V.tmin;
+  let last = performance.now();
+  const step = now => {
+    if (!V.playing) return;
+    V.t += (now - last) / 1000; last = now;
+    if (V.t >= V.tmax) { V.t = V.tmax; V.playing = false; $("play").textContent = "Play"; }
+    $("slider").value = V.t; draw();
+    if (V.playing) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+};
+
+let drag = null;
+cv.addEventListener("contextmenu", e => e.preventDefault());
+cv.addEventListener("mousedown", e => { drag = { x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey }; });
+window.addEventListener("mouseup", () => drag = null);
+window.addEventListener("mousemove", e => {
+  if (!drag || !V.built) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.pan) {
+    const cam = camera(), k = V.dist * 0.0016;
+    for (let c = 0; c < 3; c++) V.target[c] += (-dx * cam.R[c] + dy * cam.U[c]) * k;
+  } else {
+    V.yaw -= dx * 0.008;
+    V.pitch = Math.max(-1.55, Math.min(1.55, V.pitch + dy * 0.008));
+  }
+  redraw();
+});
+cv.addEventListener("wheel", e => { e.preventDefault(); V.dist *= Math.exp(e.deltaY * 0.001); V.dist = Math.max(0.3, Math.min(100, V.dist)); redraw(); }, { passive: false });
+cv.addEventListener("dblclick", () => { if (V.built) { fit(); redraw(); } });
+window.addEventListener("resize", redraw);
+</script>
+</body>
+</html>

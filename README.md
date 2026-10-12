@@ -159,6 +159,14 @@ python src\tools\recording.py SESSION.txt --extract replay
 out\qlhs_replay.exe SESSION.txt --calib replay\calibration.json --dir replay --pings --record replay\run.txt
 ```
 
+`src/tools/viewer.html` opens in any browser (no server, nothing to install): load a recording, pick a
+headset-native device and a lighthouse device, and it draws their trajectories in 3D with a time slider and the
+bookmarks. The tracker is drawn twice, in lighthouse coordinates and as the driver returns it, and the base stations
+are drawn where the driver put them at the selected moment. It also draws the tracker and the base stations under the
+"ideal" alignment: the yaw and shift (scale 1, tilt untouched) that put the tracker closest to its fixed place on the
+native device over the time after the first `alignment_checked` bookmark, with how far off the applied alignment was
+by comparison.
+
 Replaying restores the saved files and the clock, not the solver's warm state (its rays and fit), so the first minute
 or so can differ from the live session.
 
