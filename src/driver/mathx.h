@@ -45,6 +45,8 @@ inline M3 Ry(double a) {
   r.m[2][0] = -s; r.m[2][1] = 0; r.m[2][2] = c;
   return r;
 }
+// the turn about the vertical alone that best matches r: its tilt dropped
+inline M3 YawOnly(const M3 &r) { return Ry(std::atan2(r.m[0][2] - r.m[2][0], r.m[0][0] + r.m[2][2])); }
 inline V3 RyMul(double c, double s, V3 v) { return {c * v.x + s * v.z, v.y, -s * v.x + c * v.z}; }
 // rotation by |(ax, 0, az)| rad about the horizontal axis along (ax, 0, az): a tilt, no turn about the vertical
 inline M3 Tilt(double ax, double az) {

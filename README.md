@@ -85,11 +85,14 @@ and after that starts from the saved alignment. Wear a tracker or hold a
 controller meanwhile: when two base stations could be either way round, the
 devices you wear or hold decide.
 
-With three base stations, glance at the third one too. QuestLHSync's reference
-frame keeps whatever tilt SteamVR's lighthouse space had when it was first
+With three base stations, glance at the third one too. By default QuestLHSync
+aligns by a turn about the vertical and a shift alone (`sharedUp`): SteamVR's
+lighthouse space and the headset's are both taken as level, and the base
+stations stay as SteamVR places them. With `sharedUp` off, the reference frame
+keeps whatever tilt SteamVR's lighthouse space had when it was first
 seen, and with two base stations in view a tilt of 1.5° puts trackers on the
 floor 15 cm to the side. Once the cameras have seen three base stations well
-enough to tell, QuestLHSync levels the reference frame with the headset's
+enough to tell, QuestLHSync then levels the reference frame with the headset's
 gravity and keeps the level in `stations.json`. With two, the lighthouse
 controllers' and trackers' accelerometers level it as they move about.
 
@@ -121,7 +124,8 @@ Optional, in `steamvr.vrsettings` under `"driver_questlhsync"`:
 | `headset` | `""` | A headset serial to prefer when several answer |
 | `anyHmd` | `false` | Use SteamVR's headset even when it isn't named a Quest Pro, 3, 3S or Steam Frame |
 | `record` | `false` | Record every session (same as the button) |
-| `gravity` | `true` | `false` turns levelling by the lighthouse devices' accelerometers off |
+| `sharedUp` | `true` | Align by a turn about the vertical and a shift alone, no levelling; `false` aligns the tilt too (`gravity` and the third-station level then apply) |
+| `gravity` | `true` | `false` turns levelling by the lighthouse devices' accelerometers off (only with `sharedUp` off) |
 | `steadyStations` | `true` | `false` lets SteamVR move base stations by each new measurement instead of their average |
 
 With a wired headset (SteamVR's headset is a lighthouse one, or tracked by a driver that isn't a streamer's: Index, Vive, Windows Mixed Reality, ...), QuestLHSync switches itself off: no corrections, no levelling, no base station averaging, and the dashboard closes. `anyHmd` keeps it on for a headset it wouldn't otherwise accept (never a lighthouse one).

@@ -669,10 +669,10 @@ static void MaxEigVec4(double A[4][4], double v[4]) {
 }
 
 // the turn R that puts points a best on points b about their centres: R (a - ca) ~ b - cb. Three or more off one line:
-// Horn's quaternion method; fewer: a turn about the vertical alone, keeping `prev`'s tilt (one: `prev` itself).
-// Returns the worst miss.
+// Horn's quaternion method; fewer: a turn about the vertical alone, keeping `prev`'s tilt (one: `prev` itself). With
+// `flat` (shared up) always a turn about the vertical alone, no tilt. Returns the worst miss.
 static double FitTurn(const std::vector<V3> &a, const std::vector<V3> &b, const std::vector<char> &use, const M3 &prev,
-                      M3 &R, V3 &ca, V3 &cb) {
+                      M3 &R, V3 &ca, V3 &cb, bool flat) {
   std::vector<size_t> u;
   for (size_t i = 0; i < a.size(); i++)
     if (use[i]) u.push_back(i);
@@ -690,7 +690,7 @@ static double FitTurn(const std::vector<V3> &a, const std::vector<V3> &b, const 
     d = d * (1.0 / norm(d));
     for (size_t i : u) line = std::max(line, norm(cross(a[i] - a[i0], d)));
   }
-  if (line >= kLine) {
+  if (line >= kLine && !flat) {
     double S[3][3] = {};
     for (size_t i : u) {
       V3 p = a[i] - ca, q = b[i] - cb;
@@ -707,14 +707,14 @@ static double FitTurn(const std::vector<V3> &a, const std::vector<V3> &b, const 
     R = ToM3(Quat{v[0], v[1], v[2], v[3]});
   } else {
     const auto &m = prev.m;
-    M3 tilt = Ry(-std::atan2(m[0][2] - m[2][0], m[0][0] + m[2][2])) * prev;
+    M3 tilt = flat ? M3() : Ry(-std::atan2(m[0][2] - m[2][0], m[0][0] + m[2][2])) * prev;
     double sn = 0, cs = 0;
     for (size_t i : u) {
       V3 p = tilt * (a[i] - ca), q = b[i] - cb;
       sn += p.z * q.x - p.x * q.z;
       cs += p.x * q.x + p.z * q.z;
     }
-    R = u.size() >= 2 ? Ry(std::atan2(sn, cs)) * tilt : prev;
+    R = u.size() >= 2 ? Ry(std::atan2(sn, cs)) * tilt : flat ? YawOnly(prev) : prev;
   }
   double worst = 0;
   for (size_t i : u) worst = std::max(worst, norm(R * (a[i] - ca) - (b[i] - cb)));
@@ -742,7 +742,7 @@ bool Frame::Layout(const std::map<std::string, std::pair<V3, M3>> &raw, M3 &Cs, 
   if (keys.empty()) return false;
   std::vector<char> use(keys.size(), 1);
   V3 ca, cb;
-  double worst = FitTurn(a, b, use, prev, Cs, ca, cb);
+  double worst = FitTurn(a, b, use, prev, Cs, ca, cb, shared_up_);
   left.clear();
   off = 0;
   if (keys.size() >= 3 && worst > kMoved) {  // one station moved: the fit of the rest that misses least
@@ -752,7 +752,7 @@ bool Frame::Layout(const std::map<std::string, std::pair<V3, M3>> &raw, M3 &Cs, 
     for (size_t i = 0; i < keys.size(); i++) {
       use.assign(keys.size(), 1);
       use[i] = 0;
-      double w = FitTurn(a, b, use, prev, R, pa, pb);
+      double w = FitTurn(a, b, use, prev, R, pa, pb, shared_up_);
       if (w < best) {
         best = w;
         left = keys[i];
@@ -787,6 +787,7 @@ void Frame::Update(const std::map<std::string, std::pair<V3, M3>> &raw) {
     o = it->second.first;
   }
   double ang = RotDeg(Cs);
+  if (shared_up_) Cs = YawOnly(Cs);
   int ok = lay || ang < kMaxRot;
   if (ok != ok_ || (ok && RotDeg(Cs * T(Cs_)) > 0.01))
     log_(Fmt("lighthouse frame: SteamVR's is %.2f deg from the reference%s", ang,
@@ -795,8 +796,8 @@ void Frame::Update(const std::map<std::string, std::pair<V3, M3>> &raw) {
   deg_ = ang;
   if (ok) {
     Cs_ = Cs;
-    GC_ = grav_ ? G_ : M3();
-    C_ = GC_ * f_.level * Cs;
+    GC_ = !shared_up_ && grav_ ? G_ : M3();
+    C_ = shared_up_ ? Cs : GC_ * f_.level * Cs;
     o_ = o;
     oref_ = f_.anchor_p;
   } else {
@@ -2597,7 +2598,7 @@ static StationsFile LoadStations(const std::string &dir) {
 }
 
 Sync::Sync(SyncConfig cfg, LogFn log)
-    : cfg_(std::move(cfg)), log_(std::move(log)), sfile_(LoadStations(cfg_.dir)), frame_(sfile_, log_),
+    : cfg_(std::move(cfg)), log_(std::move(log)), sfile_(LoadStations(cfg_.dir)), frame_(sfile_, log_, cfg_.shared_up),
       solver_(log_, 1, sfile_.autogen ? std::map<std::string, V3>() : sfile_.fix) {
   if (cfg_.arrival_clock) expo_ = kExpoArrival;
   solver_.SetBody([this](const X4 &x) { return BodyDist(x); });
@@ -2612,6 +2613,7 @@ Sync::Sync(SyncConfig cfg, LogFn log)
              frame_.layout() ? Fmt(", the fit of %d stations", (int)sfile_.ref.size()).c_str() : ""));
   else
     log_("no stations.json yet: the reference frame is set the first time base stations show up");
+  if (cfg_.shared_up) log_("shared up: the alignment is a turn about the vertical and a shift, no levelling");
   if (cfg_.per_headset) {
     seeded_ = true;  // this headset's state.json is read once it's known (ApplyHeadset)
   } else {
@@ -3100,7 +3102,7 @@ void Sync::SetChannels(const std::map<std::string, int> &ch) {
 // One or two base stations leave the level to SteamVR, and the cameras can't fix it (gravity.h); with three, an
 // automatic frame is levelled by the cameras (LevelStep)
 bool Sync::GravityFrame(M3 &C, M3 &turn, std::string &key) {
-  if (!sfile_.loaded || frame_.ok() != 1) return false;
+  if (cfg_.shared_up || !sfile_.loaded || frame_.ok() != 1) return false;
   size_t n;
   {
     std::lock_guard<std::mutex> g(raw_m_);
@@ -3121,7 +3123,7 @@ bool Sync::GravityFrame(M3 &C, M3 &turn, std::string &key) {
 // stations.json. A measured frame is the user's own and stays as it is. A wrong alignment (two stations swapped) can
 // be levelled into fitting three stations too, so only a settled one whose worn or held devices sit at the head counts.
 void Sync::LevelStep(const std::map<std::string, std::pair<V3, M3>> &raw, double now) {
-  if (!sfile_.autogen || frame_.ok() != 1 || !solver_.has_x() || now - lock_time_ < kLevelSettle) return;
+  if (cfg_.shared_up || !sfile_.autogen || frame_.ok() != 1 || !solver_.has_x() || now - lock_time_ < kLevelSettle) return;
   if (!(BodyDist(solver_.x()) < kLevelBody)) return;
   Solver::LevelR lv;
   if (!solver_.Level(sfile_.anchor_p, lv)) return;
@@ -3279,6 +3281,7 @@ void Sync::PlaceStep(const std::map<std::string, std::pair<V3, M3>> &raw, double
 }
 
 void Sync::LevelCheck(double now) {
+  if (cfg_.shared_up) return;  // nothing is levelled to compare
   std::vector<std::string> keys;
   std::vector<V3> S, Z;
   solver_.Stations(keys, S, Z);

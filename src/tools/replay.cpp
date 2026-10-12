@@ -1,5 +1,5 @@
 // qlhs_replay: run a QuestLHSync recording through the driver's Sync, as if live.
-//   qlhs_replay <log> --calib <camera calibration json> --dir <state dir> [--out file] [--learn] [--expo s]
+//   qlhs_replay <log> --calib <camera calibration json> --dir <state dir> [--out file] [--learn] [--expo s] [--tilt]
 //               [--learn-grid] [--pings]
 // Logs without clock round trips use the arrival envelope clock and EXPO 0.020. --pings: the round trips alone, like the
 // live driver (QuestLHSync recordings have them).
@@ -19,7 +19,7 @@
 
 int main(int argc, char **argv) {
   std::string log, calib, dir, outp, xfp;
-  bool learn = false, learn_grid = false, pings = false;
+  bool learn = false, learn_grid = false, pings = false, tilt = false;
   double expo = -1;
   std::map<std::string, int> chans;
   for (int i = 1; i < argc; i++) {
@@ -36,10 +36,11 @@ int main(int argc, char **argv) {
     else if (a == "--expo" && i + 1 < argc) expo = atof(argv[++i]);
     else if (a == "--learn") learn = true;
     else if (a == "--learn-grid") learn_grid = true;
+    else if (a == "--tilt") tilt = true;  // levelled frame, not shared up
     else if (a == "--pings") pings = true;
     else log = a;
   }
-  if (log.empty() || calib.empty()) { fprintf(stderr, "usage: qlhs_replay <log> --calib file --dir statedir [--out f] [--learn] [--expo s]\n"); return 2; }
+  if (log.empty() || calib.empty()) { fprintf(stderr, "usage: qlhs_replay <log> --calib file --dir statedir [--out f] [--learn] [--expo s] [--tilt]\n"); return 2; }
   std::ifstream cf(calib, std::ios::binary);
   std::stringstream ss;
   ss << cf.rdbuf();
@@ -50,6 +51,7 @@ int main(int argc, char **argv) {
   cfg.arrival_clock = !pings;
   cfg.learn_timing = learn;
   cfg.learn_grid = learn_grid;
+  cfg.shared_up = !tilt;
   Sync sync(cfg, logfn);
   if (expo >= 0) sync.ForceExpo(expo);
   sync.SetStreamer("replay");

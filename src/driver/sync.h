@@ -225,7 +225,9 @@ struct StationsFile {
 // (gravity.h)
 class Frame {
  public:
-  explicit Frame(const StationsFile &f, LogFn log) : f_(f), log_(std::move(log)) {}
+  // shared_up: both tracking spaces are taken as gravity-aligned already, so the frame is a turn about the vertical and
+  // a shift, nothing else: no level, no gravity tilt, and the stations keep the tilt SteamVR gives them
+  Frame(const StationsFile &f, LogFn log, bool shared_up) : f_(f), log_(std::move(log)), shared_up_(shared_up) {}
   void Update(const std::map<std::string, std::pair<V3, M3>> &raw);
   bool layout() const { return f_.autogen && f_.ref.size() >= 3; }
   const std::string &left() const { return left_; }  // the station the layout fit leaves out: moved against the rest
@@ -237,7 +239,7 @@ class Frame {
   // levelled by gravity (gravity.h): tilt after the level; from the next Update
   void SetGravity(bool on, const M3 &tilt) { grav_ = on; G_ = tilt; }
   const M3 &gravity() const { return GC_; }  // the tilt in C_ (none: identity)
-  M3 Anchored() const { return f_.level * Cs_; }  // SteamVR's frame -> the reference frame, before gravity's tilt
+  M3 Anchored() const { return shared_up_ ? Cs_ : f_.level * Cs_; }  // SteamVR's frame -> the reference frame, before gravity's tilt
   int ok() const { return ok_; }
   double deg() const { return deg_; }
   void Reset();  // forgets the last update: the reference frame is new (Sync::ForceRecalibrate)
@@ -247,7 +249,7 @@ class Frame {
   LogFn log_;
   M3 C_, Cs_;  // SteamVR's frame -> the reference frame, with (and gravity's tilt) and without the level
   M3 G_, GC_;
-  bool grav_ = false;
+  bool grav_ = false, shared_up_;
   V3 o_, oref_;
   int ok_ = -1;
   double deg_ = 0;
@@ -427,6 +429,7 @@ struct SyncConfig {
   bool arrival_clock = false;  // old logs: no round trips, fixed EXPO
   bool learn_timing = true;
   bool learn_grid = false;     // tools: learn the frame period even on a Quest Pro
+  bool shared_up = true;       // align by a turn about the vertical and a shift alone (Frame); false: tilt too, levelled
 };
 
 struct Transform { bool active = false; Quat q; V3 t; };  // raw lighthouse -> Quest

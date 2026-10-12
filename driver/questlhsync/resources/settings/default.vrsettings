@@ -5,6 +5,7 @@
 		"headset" : "",
 		"anyHmd" : false,
 		"record" : false,
+		"sharedUp" : true,
 		"gravity" : true,
 		"steadyStations" : true
 	}

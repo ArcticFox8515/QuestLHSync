@@ -309,6 +309,9 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     SyncConfig cfg;
     cfg.dir = dir_;
     cfg.per_headset = true;
+    vr::EVRSettingsError se = vr::VRSettingsError_None;
+    bool shared_up = vr::VRSettings()->GetBool(kSection, "sharedUp", &se);  // yaw and shift alone, no levelling; on unset
+    cfg.shared_up = shared_up_ = se != vr::VRSettingsError_None || shared_up;
     g_sync = std::make_unique<Sync>(cfg, [](const std::string &s) { Log(s); });
     g_gravity = std::make_unique<Gravity>(dir_, [](const std::string &s) { Log(s); });
     g_gravity->SetRecord([](double t, const std::string &s) { if (g_sync) g_sync->Rec(t, "%s", s.c_str()); });
@@ -465,6 +468,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
   double last_gravity_ = 0;
   std::atomic<bool> wired_{false};  // SteamVR's headset is wired (not streamed): everything here stays off
   bool any_hmd_ = false, recording_ = false, overlay_started_ = false, steady_ = true, rel_done_ = true;
+  bool shared_up_ = true;  // Sync's: yaw and shift alone, nothing to level
   bool stood_down_ = false;  // the worker's, once wired: hooks out, search and levelling stopped
   int cmd_seen_ = 0;
   double started_ = 0, last_status_ = 0;
@@ -490,7 +494,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     s->GetString(kSection, "headset", pref, sizeof pref, &e);
     if (e == vr::VRSettingsError_None) link_->SetPreferred(pref);
     bool grav = s->GetBool(kSection, "gravity", &e);  // levelling by resting devices' gravity (gravity.h); on unset
-    g_gravity->SetEnabled(e != vr::VRSettingsError_None || grav);
+    g_gravity->SetEnabled(!shared_up_ && (e != vr::VRSettingsError_None || grav));
     bool steady = s->GetBool(kSection, "steadyStations", &e);  // base station moves averaged (relations.h); on unset
     steady_ = e != vr::VRSettingsError_None || steady;
     g_rel->SetEnabled(steady_);
