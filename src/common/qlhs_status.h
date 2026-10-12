@@ -7,7 +7,7 @@
 #define QLHS_SHM_NAME L"Local\\QuestLHSync"
 #define QLHS_OVERLAY_MUTEX L"Local\\QuestLHSyncOverlay"
 #define QLHS_MAGIC 0x53484C51u  // "QLHS"
-#define QLHS_VERSION 2
+#define QLHS_VERSION 3
 #define QLHS_RELEASE "1.21"  // magisk/build_module.py reads it
 
 enum QlhsState : int32_t {
@@ -31,6 +31,7 @@ enum QlhsCmd : int32_t {
   QLHS_CMD_RECORD_ON = 4,
   QLHS_CMD_RECORD_OFF = 5,
   QLHS_CMD_RECALIBRATE = 6,  // drop every learned and saved alignment of this headset and start over
+  QLHS_CMD_BOOKMARK = 7,     // while recording: a mark in the recording, its text in QlhsStatus::bookmark
 };
 
 #pragma pack(push, 8)
@@ -39,7 +40,7 @@ struct QlhsStation {
   int32_t support;    // sightings that fit it now
   int32_t anchor;     // 1: the reference frame's anchor station
   int32_t measured;   // 1: sits where stations.json measured it
-  int32_t pad;
+  int32_t channel;    // its channel, 0: unknown
   double last_seen;   // s since the cameras last saw it, < 0: not yet
   double dist;        // m from the headset
 };
@@ -75,5 +76,6 @@ struct QlhsStatus {
   char log[8][120];
   volatile int32_t cmd_seq;  // overlay -> driver
   int32_t cmd;
+  char bookmark[160];  // QLHS_CMD_BOOKMARK's text, written before cmd_seq
 };
 #pragma pack(pop)

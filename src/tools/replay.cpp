@@ -1,5 +1,5 @@
 // qlhs_replay: run a QuestLHSync recording through the driver's Sync, as if live.
-//   qlhs_replay <log> --calib <camera calibration json> --dir <state dir> [--out file] [--learn] [--expo s] [--tilt]
+//   qlhs_replay <log> --calib <camera calibration json> --dir <state dir> [--out file] [--learn] [--expo s] [--tilt] [--record f]
 //               [--learn-grid] [--pings]
 // Logs without clock round trips use the arrival envelope clock and EXPO 0.020. --pings: the round trips alone, like the
 // live driver (QuestLHSync recordings have them).
@@ -7,6 +7,9 @@
 // --learn-grid: learn the cameras' frame period as for headsets other than the Quest Pro, to test that.
 // --channel SERIAL=N: a base station's channel, for older logs.
 // --xf file: the transform applied to the lighthouse devices (raw -> Quest: pc_ns qw qx qy qz tx ty tz), every 0.25 s
+// --tilt: align the tilt too, levelled (SyncConfig::shared_up off) - the way before shared up.
+// --record file: the replay's own recording (the diagnostics of docs/recording.md): the same sightings and the same
+// decisions' records as a live session's, to diff a change of behaviour against the original recording.
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -18,7 +21,7 @@
 #include "../driver/sync.h"
 
 int main(int argc, char **argv) {
-  std::string log, calib, dir, outp, xfp;
+  std::string log, calib, dir, outp, xfp, record;
   bool learn = false, learn_grid = false, pings = false, tilt = false;
   double expo = -1;
   std::map<std::string, int> chans;
@@ -32,6 +35,7 @@ int main(int argc, char **argv) {
     else if (a == "--dir" && i + 1 < argc) dir = argv[++i];
     else if (a == "--out" && i + 1 < argc) outp = argv[++i];
     else if (a == "--xf" && i + 1 < argc) xfp = argv[++i];
+    else if (a == "--record" && i + 1 < argc) record = argv[++i];  // the replay's own recording, to compare with the first
     else if (a == "--rays" && i + 1 < argc) g_ray_dump = fopen(argv[++i], "w");  // every sighting + the stations
     else if (a == "--expo" && i + 1 < argc) expo = atof(argv[++i]);
     else if (a == "--learn") learn = true;
@@ -40,7 +44,7 @@ int main(int argc, char **argv) {
     else if (a == "--pings") pings = true;
     else log = a;
   }
-  if (log.empty() || calib.empty()) { fprintf(stderr, "usage: qlhs_replay <log> --calib file --dir statedir [--out f] [--learn] [--expo s] [--tilt]\n"); return 2; }
+  if (log.empty() || calib.empty()) { fprintf(stderr, "usage: qlhs_replay <log> --calib file --dir statedir [--out f] [--learn] [--expo s] [--tilt] [--record f]\n"); return 2; }
   std::ifstream cf(calib, std::ios::binary);
   std::stringstream ss;
   ss << cf.rdbuf();
@@ -52,12 +56,18 @@ int main(int argc, char **argv) {
   cfg.learn_timing = learn;
   cfg.learn_grid = learn_grid;
   cfg.shared_up = !tilt;
+  cfg.lossless_record = true;
   Sync sync(cfg, logfn);
   if (expo >= 0) sync.ForceExpo(expo);
   sync.SetStreamer("replay");
   sync.SetChannels(chans);
   std::string err;
   if (!sync.SetCalibration(ss.str(), &err)) { fprintf(stderr, "calibration: %s\n", err.c_str()); return 1; }
+  if (!record.empty()) {
+    FILE *capture = fopen(record.c_str(), "w");
+    if (!capture) { fprintf(stderr, "can't open %s\n", record.c_str()); return 1; }
+    sync.SetRecord(capture);
+  }
   FILE *out = outp.empty() ? nullptr : fopen(outp.c_str(), "w");
   FILE *xf = xfp.empty() ? nullptr : fopen(xfp.c_str(), "w");
   long ticks = 0;
@@ -76,7 +86,10 @@ int main(int argc, char **argv) {
     double pc = atoll(line) / 1e9;
     char kind = sp[1];
     const char *rest = sp + 3;
-    if (!t0) { t0 = pc; next_tick = pc; next_print = pc + 10; }
+    if (!t0) {
+      t0 = pc; next_tick = pc; next_print = pc + 10;
+      sync.Snapshot(pc);  // when recording (--record): the calibration, the saved files and the rest it starts from
+    }
     tnow = pc;
     nl++;
     if (kind == 'P') {
@@ -144,6 +157,7 @@ int main(int argc, char **argv) {
   printf("%s\n", Sync::Describe({}, sync.spots()).c_str());
   if (out) fclose(out);
   if (xf) fclose(xf);
+  sync.SetRecord(nullptr);
   if (g_ray_dump) {
     std::vector<std::string> keys;
     std::vector<V3> S, Z;

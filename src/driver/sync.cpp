@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdarg>
 #include <cstring>
 #include <ctime>
@@ -254,6 +255,16 @@ bool Optics::InImage(int cam, V3 dc, double margin) const {
   return x >= margin && y >= margin && x <= c.w - margin && y <= c.h - margin;
 }
 
+void Optics::Trace(double now, const TraceFn &trace) const {
+  for (int i = 0; i < kMaxCam; i++) {
+    const CamCal &c = cams_[i];
+    if (!c.valid) continue;
+    V3 x = c.R.col(0), y = c.R.col(1), z = c.R.col(2);
+    trace(now, Fmt("D camera_calibration cam=%d use=%d w=%d h=%d f=%.9f fy=%.9f cx=%.9f cy=%.9f ir=%.9f t=%.9f,%.9f,%.9f axis_norm=%.9f,%.9f,%.9f determinant=%.9f exact_time=%d",
+                   i, c.use, c.w, c.h, c.f, c.fy, c.cx, c.cy, c.ir, c.t.x, c.t.y, c.t.z, norm(x), norm(y), norm(z),
+                   dot(x, cross(y, z)), exact_time_));
+  }
+}
 // ================================================================ frame grid, clock
 static double PyMod(double a, double m) {
   double r = std::fmod(a, m);
@@ -406,6 +417,11 @@ bool Clock::Map(double hs, double &pc) {
   return true;
 }
 
+void Clock::Trace(double now, const TraceFn &trace) const {
+  trace(now, Fmt("D clock has=%d dirty=%d slope=%.12g offset_s=%.12g reference_hs=%.9f rtt_s=%.9f bins=%zu", has_, dirty_, a_, b_, x0_, rtt_, env_.size()));
+  for (const auto &kv : env_)
+    trace(now, Fmt("D clock_bin bin=%lld hs=%.9f offset_s=%.12g rtt_s=%.9f", kv.first, kv.second.hs, kv.second.d, kv.second.rtt));
+}
 // ================================================================ poses
 // Faster than this from a to b, the head didn't get there: the pose stream jumped
 static bool PoseJump(const PoseS &a, const PoseS &b, bool *rot = nullptr, bool *pos = nullptr) {
@@ -556,6 +572,30 @@ bool PoseHist::Latest(V3 &p, double *t) const {
   return true;
 }
 
+// the poses either side of t and the newest, for a recording (NaN: none)
+void PoseHist::TraceBracket(double t, double &before, double &after, double &latest) const {
+  std::lock_guard<std::mutex> g(m_);
+  before = after = latest = NAN;
+  if (!i_) return;
+  latest = ring_[(i_ - 1) % N].t;
+  uint64_t i;
+  if (!Find(t, i)) return;
+  before = ring_[i % N].t;
+  if (i + 1 < i_) after = ring_[(i + 1) % N].t;
+}
+
+// the newest kRecPoses s of poses: a recording starts from these (the pose stream is ~250 Hz)
+void PoseHist::TraceHistory(double now, const TraceFn &trace) const {
+  std::lock_guard<std::mutex> g(m_);
+  if (!i_) return;
+  double from = ring_[(i_ - 1) % N].t - kRecPoses;
+  for (uint64_t i = i_ > (uint64_t)N ? i_ - N : 0; i < i_; i++) {
+    const PoseS &s = ring_[i % N];
+    if (s.t >= from)
+      trace(now, Fmt("D history_pose t=%.9f q=%.9f,%.9f,%.9f,%.9f p=%.9f,%.9f,%.9f", s.t, s.q.w, s.q.x, s.q.y, s.q.z,
+                     s.p.x, s.p.y, s.p.z));
+  }
+}
 // ================================================================ reference frame
 static Quat QuatFromJ(const JVal *v) {
   auto q = v ? v->nums() : std::vector<double>();
@@ -816,6 +856,25 @@ void Frame::Reset() {
 }
 
 // ================================================================ solver
+// the state a recording starts from (the sightings and camera poses kept, and the rest of what Step goes on from)
+void Solver::TraceHistory(double now, const TraceFn &trace) const {
+  std::lock_guard<std::mutex> g(m_);
+  std::ostringstream rng;
+  rng << rng_;
+  trace(now, "J solver_rng " + JsonString(rng.str()));
+  trace(now, Fmt("D solver_initial has_x=%d has_anchor=%d since=%.9f seen=%.9f x=%.9f,%.9f,%.9f,%.9f anchor=%.9f,%.9f,%.9f,%.9f",
+                 has_x_, has_anchor_, since_, seen_, x_[0], x_[1], x_[2], x_[3], anchor_[0], anchor_[1], anchor_[2], anchor_[3]));
+  trace(now, Fmt("D solver_timers last_acq=%.9f last_id=%.9f brk=%.9f resets=%d has_acq=%d acq=%.9f,%.9f,%.9f,%.9f",
+                 last_acq_, last_id_, brk_, resets_, has_acq_x_, acq_x_[0], acq_x_[1], acq_x_[2], acq_x_[3]));
+  for (size_t n = 0; n < rt_.size(); n++)
+    trace(now, Fmt("D history_ray t=%.9f hg=%.9f cam=%d bright=%d O=%.9f,%.9f,%.9f D=%.9f,%.9f,%.9f", rt_[n], rg_[n],
+                   rc_[n], rb_[n], ro_[n].x, ro_[n].y, ro_[n].z, rd_[n].x, rd_[n].y, rd_[n].z));
+  for (const auto &f : frames_) {
+    Quat q = ToQuat(f.R);
+    trace(now, Fmt("D history_frame t=%.9f hg=%.9f cam=%d O=%.9f,%.9f,%.9f q=%.9f,%.9f,%.9f,%.9f", f.t, f.g, f.cam, f.o.x,
+                   f.o.y, f.o.z, q.w, q.x, q.y, q.z));
+  }
+}
 Solver::Solver(LogFn log, uint64_t seed, std::map<std::string, V3> fix)
     : fix_(std::move(fix)), log_(std::move(log)), rng_(seed) {}
 
@@ -2629,7 +2688,7 @@ Sync::Sync(SyncConfig cfg, LogFn log)
   }
 }
 
-Sync::~Sync() {}
+Sync::~Sync() { SetRecord(nullptr); }
 
 void Sync::LoadState() {
   quest_.clear();
@@ -2707,9 +2766,11 @@ bool Sync::Seed(const std::map<std::string, V3> &raw, X4 &x, double &miss) {
   return true;
 }
 
-bool Sync::SetCalibration(const std::string &json, std::string *err) {
+bool Sync::SetCalibration(const std::string &json, std::string *err, double pc) {
   std::lock_guard<std::mutex> g(net_);
   if (!optics_.Load(json, err)) return false;
+  calibration_ = json;
+  Rec(pc, "J calibration %s", JsonString(json).c_str());
   have_optics_ = true;
   std::string left_out = optics_.Unused();
   if (!left_out.empty()) log_("cameras " + left_out + " left out: they look down, the base stations hang above");
@@ -2938,22 +2999,129 @@ double Sync::BodyMotion(const X4 &x, double &moved) {
 }
 
 void Sync::SetRecord(FILE *f) {
-  std::lock_guard<std::mutex> g(rec_m_);
+  recording_ = false;
+  { std::lock_guard<std::mutex> g(rec_m_); rec_stopping_ = true; }
+  rec_cv_.notify_one();
+  if (rec_writer_.joinable()) rec_writer_.join();  // writes what is queued
   if (rec_) fclose(rec_);
   rec_ = f;
-  recording_ = f != nullptr;
+  if (!f) return;
+  {
+    std::lock_guard<std::mutex> g(rec_m_);
+    rec_stopping_ = false;
+    rec_dropped_ = 0;
+    rec_bytes_ = 0;
+    rec_queue_.clear();
+  }
+  rec_writer_ = std::thread([this, f] {
+    for (;;) {
+      std::deque<std::string> batch;
+      {
+        std::unique_lock<std::mutex> g(rec_m_);
+        rec_cv_.wait(g, [&] { return rec_stopping_ || !rec_queue_.empty(); });
+        if (rec_queue_.empty() && rec_stopping_) break;
+        batch.swap(rec_queue_);
+        rec_bytes_ = 0;
+      }
+      for (const auto &line : batch) fwrite(line.data(), 1, line.size(), f);
+    }
+    if (rec_dropped_) fprintf(f, "%lld D record_loss dropped=%llu\n", rec_last_ns_, (unsigned long long)rec_dropped_);
+    fflush(f);
+  });
+  recording_ = true;
 }
 
+// A record is queued for the writer thread; one over the queue limit is dropped and counted. Any length: a camera
+// calibration is tens of KB.
 void Sync::Rec(double t, const char *fmt, ...) {
   if (!recording_) return;
-  std::lock_guard<std::mutex> g(rec_m_);
-  if (!rec_) return;
-  fprintf(rec_, "%lld ", (long long)std::llround(t * 1e9));
   va_list ap;
   va_start(ap, fmt);
-  vfprintf(rec_, fmt, ap);
+  va_list measure;
+  va_copy(measure, ap);
+  int length = vsnprintf(nullptr, 0, fmt, measure);
+  va_end(measure);
+  if (length < 0) { va_end(ap); return; }
+  std::vector<char> body((size_t)length + 1);
+  vsnprintf(body.data(), body.size(), fmt, ap);
   va_end(ap);
-  fputc('\n', rec_);
+  long long ns = (long long)std::llround(t * 1e9);
+  std::string line = std::to_string(ns) + " " + body.data() + "\n";
+  for (;;) {
+    {
+      std::lock_guard<std::mutex> g(rec_m_);
+      if (!recording_ || rec_stopping_) return;
+      rec_last_ns_ = ns;
+      bool full = rec_bytes_ + line.size() > kRecQueue && rec_bytes_ > 0;
+      if (full && !cfg_.lossless_record) { rec_dropped_++; return; }
+      if (!full) {
+        rec_bytes_ += line.size();
+        rec_queue_.push_back(std::move(line));
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));  // a tool replaying faster than the disk writes: wait
+  }
+  rec_cv_.notify_one();
+}
+
+// the driver's facts about this session (settings, headset, devices): kept for Snapshot too, as a recording can start
+// after them
+void Sync::Metadata(double now, const std::string &key, const std::string &value) {
+  { std::lock_guard<std::mutex> g(meta_m_); metadata_[key] = value; }
+  Rec(now, "J %s %s", key.c_str(), JsonString(value).c_str());
+}
+
+// What a recording starts from, so that it can be read (and replayed) without the machine it came from: the camera
+// calibration, the saved files, the clock, the poses and sightings kept, the frame and the alignment so far.
+void Sync::Snapshot(double now) {
+  if (!recording_) return;
+  Rec(now, "I recording_schema 1");
+  TraceFn trace = [this](double t, const std::string &s) { Rec(t, "%s", s.c_str()); };
+  {
+    std::lock_guard<std::mutex> g(net_);
+    Rec(now, "J calibration %s", JsonString(calibration_).c_str());
+    clock_.Trace(now, trace);
+    optics_.Trace(now, trace);
+    Rec(now, "D initial timing_s=%.9f timing_learned=%d applied=%d paused=%d applied_x=%.9f,%.9f,%.9f,%.9f", expo_.load(),
+        timing_learned_.load(), have_applied_, paused_, applied_[0], applied_[1], applied_[2], applied_[3]);
+  }
+  {
+    std::lock_guard<std::mutex> g(meta_m_);
+    for (const auto &kv : metadata_) Rec(now, "J %s %s", kv.first.c_str(), JsonString(kv.second).c_str());
+  }
+  {
+    std::lock_guard<std::mutex> g(st_m_);
+    Rec(now, "J streamer %s", JsonString(streamer_).c_str());
+  }
+  std::vector<std::pair<std::string, std::string>> files{{"stations.json", Join(cfg_.dir, "stations.json")},
+                                                         {"state.json", state_path_},
+                                                         {"gravity.json", Join(cfg_.dir, "gravity.json")},
+                                                         {"relations.json", Join(cfg_.dir, "relations.json")}};
+  for (const auto &f : files) {
+    std::string text;
+    bool exists = !f.second.empty() && ReadFile(f.second, text);
+    Rec(now, "J %s %s", f.first.c_str(), JsonString(text).c_str());
+    Rec(now, "D state_snapshot file=%s exists=%d", f.first.c_str(), exists);
+  }
+  Rec(now, "D config arrival_clock=%d learn_timing=%d learn_grid=%d shared_up=%d bright=%d max_px=%d wmax_deg_s=%.3f gate_deg=%.3f inlier_deg=%.3f acq_window_s=%.3f fit_window_s=%.3f tau_s=%.3f max_rot_deg=%.3f pose_wait_s=%.3f",
+      cfg_.arrival_clock, cfg_.learn_timing, cfg_.learn_grid, cfg_.shared_up, kBright, kMaxPx, kWmax, Solver::GATE,
+      Solver::INLIER, Solver::ACQ_WIN, Solver::WIN, Solver::TAU, kMaxRot, kPoseWait);
+  Rec(now, "D sync_timers seeded=%d last_step=%.9f last_timing=%.9f last_level=%.9f lock_time=%.9f", seeded_, last_step_,
+      last_timing_, last_level_, lock_time_);
+  M3 C;
+  V3 t;
+  frame_.Rotation(C, t);
+  Quat q = ToQuat(C), l = ToQuat(sfile_.level), g = ToQuat(frame_.gravity());
+  Rec(now, "D reference_initial layout=%d ok=%d q=%.9f,%.9f,%.9f,%.9f t=%.9f,%.9f,%.9f level_q=%.9f,%.9f,%.9f,%.9f gravity_q=%.9f,%.9f,%.9f,%.9f",
+      frame_.layout(), frame_.ok(), q.w, q.x, q.y, q.z, t.x, t.y, t.z, l.w, l.x, l.y, l.z, g.w, g.x, g.y, g.z);
+  poses_.TraceHistory(now, trace);
+  solver_.TraceHistory(now, trace);
+  {
+    std::lock_guard<std::mutex> g2(body_m_);
+    for (const auto &b : body_) Rec(now, "D history_body t=%.9f dev=%d raw=%.9f,%.9f,%.9f", b.t, b.dev, b.p.x, b.p.y, b.p.z);
+  }
+  last_s_ = 0;  // the stations go into the recording at the first Tick, not up to 10 s on
 }
 
 FILE *g_ray_dump = nullptr;
@@ -2968,6 +3136,7 @@ void Sync::OnLine(double pc, const char *line) {
   int mean, off = 0;
   if (sscanf(line, "F %d %u %lld %d %d%n", &cam, &k, &tus, &mean, &nb, &off) < 5) return;
   std::lock_guard<std::mutex> g(net_);
+  processing_pc_ = pc;
   if (have_optics_ && !optics_.Used(cam)) return;  // a camera that can't see the base stations: not worth a frame grid
   nframes_++;
   double hs = tus / 1e6;
@@ -2999,20 +3168,27 @@ void Sync::OnLine(double pc, const char *line) {
   nb = (int)bl.size();
   spots_.frames++;
   spots_.seen += nb;
-  if (!have_optics_) { spots_.other += nb; return; }
+  if (!have_optics_) { spots_.other += nb; TraceSpots({pc, NAN, NAN, NAN, cam, have_lag, bl, k}, "missing_calibration", NAN); return; }
   double hg = have_lag ? hs - lag : std::numeric_limits<double>::quiet_NaN();  // frame time, headset clock
   if (have_lag && grid_.period(cam) > 0) solver_.SetFramePeriod(grid_.period(cam));
   double grid_pc;
-  if (!clock_.Map(hs - (have_lag ? lag : 0.0), grid_pc)) { spots_.other += nb; return; }
+  if (!clock_.Map(hs - (have_lag ? lag : 0.0), grid_pc)) {
+    spots_.other += nb;
+    TraceSpots({pc, NAN, hg, NAN, cam, have_lag, bl, k}, "unmapped_clock", NAN);
+    return;
+  }
   double expo = expo_;
   double t = grid_pc - expo - (have_lag ? 0.0 : kLagFallback);
-  waiting_.push_back({pc, t, hg, grid_pc, cam, have_lag, std::move(bl)});
+  Rec(pc, "D frame cam=%d seq=%u hs=%.9f grid_pc=%.9f pose_t=%.9f lag_s=%.9f exact_time=%d have_lag=%d period_s=%.9f rtt_s=%.9f waiting=%zu blobs=%d",
+      cam, k, hs, grid_pc, t, lag, optics_.exact_time(), have_lag, grid_.period(cam), clock_.rtt(), waiting_.size(), nb);
+  waiting_.push_back({pc, t, hg, grid_pc, cam, have_lag, std::move(bl), k});
   // the frames whose head pose is in (one after their pose time), or that waited long enough, oldest first
   while (!waiting_.empty()) {
     V3 lp;
     double lt;
     const Shot &f = waiting_.front();
     if (!(pc - f.pc >= kPoseWait || (poses_.Latest(lp, &lt) && lt > f.t))) break;
+    processing_pc_ = pc;
     Use(f);
     waiting_.pop_front();
   }
@@ -3025,7 +3201,7 @@ void Sync::Use(const Shot &f) {
   const std::vector<Spot> &bl = f.bl;
   M3 R; V3 p;
   double w;
-  if (!poses_.At(t, R, p) || !poses_.Speed(t, w)) { spots_.other += nb; return; }
+  if (!poses_.At(t, R, p) || !poses_.Speed(t, w)) { spots_.other += nb; TraceSpots(f, "missing_pose", NAN); return; }
   bool still = poses_.Still(t);
   {  // while SteamVR's headset stands still, do the lamps and windows the cameras see stand still too?
     std::vector<std::pair<double, double>> big;
@@ -3042,7 +3218,7 @@ void Sync::Use(const Shot &f) {
       }
     prev = big;
   }
-  if (still) { spots_.still += nb; return; }
+  if (still) { spots_.still += nb; TraceSpots(f, "still_head", w, &R, &p); return; }
   M3 Rc;
   V3 tc;
   if (have_lag && w <= kWmax && optics_.Pose(cam, Rc, tc)) solver_.AddFrame(t, hg, cam, p + R * tc, R * Rc);
@@ -3062,6 +3238,23 @@ void Sync::Use(const Shot &f) {
     solver_.Add(t, p + R * o, R * d, hg, cam, bright);  // dim ones too: they tell when the room is too light
     if (bright || solver_.starved()) spots_.used++;
     else spots_.dim++;
+  }
+  TraceSpots(f, nullptr, w, &R, &p);
+}
+
+void Sync::TraceSpots(const Shot &f, const char *reason, double speed, const M3 *R, const V3 *p) {
+  if (!recording_) return;
+  double before, after, latest;
+  poses_.TraceBracket(f.t, before, after, latest);
+  for (size_t i = 0; i < f.bl.size(); i++) {
+    const Spot &b = f.bl[i];
+    V3 o{NAN, NAN, NAN}, d{NAN, NAN, NAN};
+    bool ray = have_optics_ && optics_.Ray(f.cam, b.x10 / 10.0 - 0.5, b.y10 / 10.0 - 0.5, o, d);
+    if (ray && R && p) { o = *p + *R * o; d = *R * d; }
+    const char *why = reason ? reason : b.npx > kMaxPx ? "oversized" : !ray ? "invalid_unprojection" : speed > kWmax ? "fast_head" : "solver_added";
+    Rec(processing_pc_, "D observation id=%llu cam=%d seq=%u blob=%zu x10=%d y10=%d npx=%d peak=%d arrival=%.9f pose_t=%.9f processed=%.9f wait_s=%.9f pose_before=%.9f pose_after=%.9f pose_latest=%.9f speed_deg_s=%.6f reason=%s ray_valid=%d world=%d O=%.9f,%.9f,%.9f D=%.9f,%.9f,%.9f",
+        (unsigned long long)ObservationId(f.cam, f.seq, (int)i), f.cam, f.seq, i, b.x10, b.y10, b.npx, b.peak, f.pc, f.t,
+        processing_pc_, processing_pc_ - f.pc, before, after, latest, speed, why, ray, R && p, o.x, o.y, o.z, d.x, d.y, d.z);
   }
 }
 
@@ -3379,6 +3572,11 @@ Transform Sync::Tick(double now) {
     std::map<std::string, V3> cs;
     for (auto &kv : raw) {
       V3 p; M3 R;
+      if (recording_) {  // as SteamVR gives it, before any frame
+        Quat rq = ToQuat(kv.second.second);
+        Rec(now, "D raw_station serial=%s p=%.9f,%.9f,%.9f q=%.9f,%.9f,%.9f,%.9f", kv.first.c_str(), kv.second.first.x,
+            kv.second.first.y, kv.second.first.z, rq.w, rq.x, rq.y, rq.z);
+      }
       frame_.Apply(kv.second.first, kv.second.second, p, R);
       solver_.SetStation(kv.first, p, R);
       if (now - last_s_ >= 10) {
@@ -3401,6 +3599,7 @@ Transform Sync::Tick(double now) {
         M3 R;
         frame_.Unlevelled(e.p, M3(), p, R);
         Rec(e.t, "B %d %.4f %.4f %.4f", e.dev, p.x, p.y, p.z);
+        Rec(now, "D body_pose t=%.9f dev=%d raw=%.9f,%.9f,%.9f", e.t, e.dev, e.p.x, e.p.y, e.p.z);
       }
     }
     {
@@ -3422,6 +3621,16 @@ Transform Sync::Tick(double now) {
       }
     }
     StepStat st = solver_.Step(now);
+    if (recording_) {
+      Rec(now, "D lock_quality locked=%d cond=%d jump=%d acq=%d acq_sa=%d acq_cur=%d acq_tight=%d n=%d med_deg=%.6f",
+          Locked(solver_.has_x(), st), st.cond, st.jump, st.has_acq, st.acq_sa, st.acq_cur, st.acq_tight, st.n,
+          st.has_med ? st.med : NAN);
+      for (const auto &s : st.per)
+        Rec(now, "D lock_station serial=%s inliers=%d last=%.9f", s.first.c_str(), s.second, st.last.count(s.first) ? st.last[s.first] : -1);
+      Rec(now, "D layout layout=%d registered=%zu reference=%zu ok=%d rotation_deg=%.6f miss_m=%.9f left=%s level_deg=%.6f gravity_deg=%.6f",
+          frame_.layout(), raw.size(), sfile_.ref.size(), frame_.ok(), frame_.deg(), frame_.miss(),
+          frame_.left().empty() ? "none" : frame_.left().c_str(), RotDeg(sfile_.level), RotDeg(frame_.gravity()));
+    }
     if (solver_.resets() != resets_seen_) { resets_seen_ = solver_.resets(); lock_time_ = now; }
     {
       std::lock_guard<std::mutex> g(st_m_);
@@ -3467,6 +3676,8 @@ Transform Sync::Tick(double now) {
         std::lock_guard<std::mutex> g(net_);
         ok = timing_.Estimate(poses_, x, S, Z, cur, !timing_learned_, best, n, sp);
       }
+      Rec(now, "D timing result=%s current_s=%.9f best_s=%.9f sightings=%d left_s=%.9f right_s=%.9f left_n=%d right_n=%d ci_s=%.9f",
+          ok ? "estimated" : "no_estimate", cur, ok ? best : NAN, ok ? n : 0, sp.left, sp.right, sp.nl, sp.nr, sp.ci);
       if (!ok && std::isfinite(sp.left) && now - split_said_ >= 300) {
         split_said_ = now;
         log_(Fmt("timing: turning left fits %.1f ms, turning right %.1f ms%s: too unsure to take, it stays %.1f ms",
@@ -3544,6 +3755,12 @@ Transform Sync::Tick(double now) {
   out.active = true;
   out.q = ToQuat(R * C);
   out.t = R * tc + V3{applied_[1], applied_[2], applied_[3]};
+  if (recording_ && now - last_transform_trace_ >= 1) {
+    last_transform_trace_ = now;
+    Rec(now, "D transform q=%.9f,%.9f,%.9f,%.9f t=%.9f,%.9f,%.9f solved=%.9f,%.9f,%.9f,%.9f applied=%.9f,%.9f,%.9f,%.9f paused=%d shared_up=%d tilt_deg=%.9f",
+        out.q.w, out.q.x, out.q.y, out.q.z, out.t.x, out.t.y, out.t.z, x[0], x[1], x[2], x[3], applied_[0], applied_[1],
+        applied_[2], applied_[3], paused_, cfg_.shared_up, TiltDeg(ToM3(out.q)));
+  }
   return out;
 }
 

@@ -97,7 +97,10 @@ gravity and keeps the level in `stations.json`. With two, the lighthouse
 controllers' and trackers' accelerometers level it as they move about.
 
 - **Pause corrections** holds lighthouse devices where they are.
-- **Record session** saves what the driver receives to a file, for bug reports.
+- **Record session** saves what the driver receives, and what it makes of it, to a file in
+  `%LOCALAPPDATA%\QuestLHSync\recordings` (the newest ten are kept), for bug reports and for checking a change of
+  behaviour. While recording, buttons mark what you do (room lights, a base station switched off or on, alignment
+  checked) in the file. See [Recordings](#recordings).
 - **Force recalibrate** drops everything learned about the alignment and starts
   over, for when it sits stuck on a wrong fit. It clears the sightings, the fit,
   the headset's saved alignment and pose timing, and an automatic reference frame
@@ -112,6 +115,52 @@ of its serial number), so switching between headsets doesn't seed one with the
 other's alignment or pose timing. The `state.json` of earlier versions moves to
 the first headset that connects. `stations.json`, the reference frame of your
 base stations, is shared by all headsets.
+
+## Recordings
+
+A recording is a text file, one record per line: the PC clock in nanoseconds, a letter, the rest.
+
+| Record | Holds |
+|---|---|
+| `F`, `T`, `Q` | What the headset sends: camera spots, its own notes, clock round trips |
+| `P`, `S`, `B`, `W` | SteamVR's: the headset's pose, the base stations (reference frame), worn and held devices, their accelerometers |
+| `A`, `I` | The alignment about once a second (applied, solved), and notes |
+| `M "text"` | A bookmark from the dashboard |
+| `J key "text"` | Facts and files, JSON-escaped: the camera calibration, `stations.json`, `state.json`, `gravity.json`, `relations.json` as the recording began, the driver's settings and version, the headset's hello, every message of the log (`event`) |
+| `D name key=value ...` | Diagnostics, never read back by the driver: see below |
+
+The `D` records:
+
+- `observation`: every camera spot with its camera, frame and blob (`id`), size, brightness, the pose it was matched to,
+  the ray in the world, and why it was not given to the solver (`still_head`, `fast_head`, `oversized`,
+  `invalid_unprojection`, `missing_pose`, `unmapped_clock`, `missing_calibration`; `solver_added`: it was). `frame`:
+  the clock mapping, pose timing and waiting frames behind it.
+- `raw_station`, `body_pose`, `station_health`, `device_pose`: SteamVR's base stations and devices as it gives them (before
+  any frame), what it says of each base station (connected, valid, tracking result), and every device's pose as it came
+  in and as it left (`device_pose`, 100 Hz at most per device: the world part, the driver's own part, and the
+  transform applied).
+- `lock_quality`, `lock_station`, `layout`, `transform`, `timing`: once a second, whether the fit holds and how well, per
+  station support, the reference frame, the transform the lighthouse devices get, and the pose timing estimate.
+- `history_*`, `solver_*`, `clock*`, `camera_calibration`, `initial`, `config`, `reference_initial`, `state_snapshot`: the
+  state at the start, so that a recording begun mid-session is still readable (30 s of head poses, the sightings and
+  camera poses the solver keeps).
+- `record_loss` (the writer fell behind and dropped records, and how many) and `record_end` (the recording ended
+  cleanly) are the last lines.
+
+The records go to the file from a thread of their own. Recordings hold base station and device serial numbers
+and the headset's, and the camera images' bright spots, not the images.
+
+`python src/tools/recording.py SESSION.txt` summarises one; `--extract DIR` writes its calibration and saved files to
+`DIR`. To run it again through the driver's solver, and record that run to compare with:
+
+```
+build_replay.bat
+python src\tools\recording.py SESSION.txt --extract replay
+out\qlhs_replay.exe SESSION.txt --calib replay\calibration.json --dir replay --pings --record replay\run.txt
+```
+
+Replaying restores the saved files and the clock, not the solver's warm state (its rays and fit), so the first minute
+or so can differ from the live session.
 
 ## Settings
 

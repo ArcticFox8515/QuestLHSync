@@ -137,6 +137,9 @@ struct Page {
   std::vector<Button> buttons;
   int hover = -1;
 };
+// while recording: marks put in the recording, to tell afterwards what was done when (the second row of buttons)
+static int g_bookmark_station = 0;
+enum { MARK_LIGHTS_OFF = 100, MARK_LIGHTS_ON, MARK_STATION_OFF, MARK_STATION_ON, MARK_CHECKED, MARK_SELECT_STATION };
 
 static void StateText(const QlhsStatus &s, bool stale, std::wstring &title, std::wstring &sub, uint32_t &color) {
   if (stale) { title = L"Driver not running"; sub = L"The QuestLHSync driver isn't updating. Restart SteamVR."; color = col::red; return; }
@@ -289,13 +292,26 @@ static void Draw(Canvas &cv, Page &pg, const QlhsStatus &s, bool stale) {
   pg.buttons.push_back({304, by, 210, bh, s.recording ? QLHS_CMD_RECORD_OFF : QLHS_CMD_RECORD_ON,
                         s.recording ? L"Stop recording" : L"Record session", false});
   pg.buttons.push_back({530, by, 240, bh, QLHS_CMD_RECALIBRATE, L"Force recalibrate", false});
+  if (s.recording) {
+    int y = H - 114;
+    pg.buttons.push_back({48, y, 150, 36, MARK_LIGHTS_OFF, L"Lights off", false});
+    pg.buttons.push_back({208, y, 150, 36, MARK_LIGHTS_ON, L"Lights on", false});
+    if (s.nst > 0) {
+      const auto &st = s.st[g_bookmark_station % s.nst];
+      pg.buttons.push_back({368, y, 250, 36, MARK_SELECT_STATION, L"Station: " + Wide(st.serial), false});
+      pg.buttons.push_back({628, y, 150, 36, MARK_STATION_OFF, L"Station off", false});
+      pg.buttons.push_back({788, y, 150, 36, MARK_STATION_ON, L"Station on", false});
+    }
+    pg.buttons.push_back({948, y, 284, 36, MARK_CHECKED, L"Alignment checked", false});
+  }
   for (size_t i = 0; i < pg.buttons.size(); i++) {
     auto &b = pg.buttons[i];
     bool hov = (int)i == pg.hover;
     uint32_t fill = b.primary ? col::blue : hov ? col::line : col::card2;
     p.Rect(b.x, b.y, b.w, b.h, fill, 10);
     if (b.cmd == QLHS_CMD_RECORD_OFF) p.Dot(b.x + 26, b.y + bh / 2, 6, col::red);
-    p.Text(b.x + b.w / 2 + (b.cmd == QLHS_CMD_RECORD_OFF ? 10 : 0), b.y + 11, b.label, h2, col::text, 1);
+    p.Text(b.x + b.w / 2 + (b.cmd == QLHS_CMD_RECORD_OFF ? 10 : 0), b.y + (b.h == 36 ? 7 : 11), b.label,
+           b.h == 36 ? small : h2, col::text, 1);
   }
   p.Text(W - 48, by + 14, L"Settings: steamvr.vrsettings → driver_questlhsync", small, col::faint, 2);
 }
@@ -459,6 +475,22 @@ static bool ReadStatus(QlhsStatus &out) {
 
 static void SendCmd(int cmd) {
   if (!g_shm) return;
+  if (cmd == MARK_SELECT_STATION) { g_bookmark_station++; return; }
+  if (cmd >= MARK_LIGHTS_OFF && cmd <= MARK_CHECKED) {
+    QlhsStatus s{};
+    if (!ReadStatus(s) || !s.recording) return;
+    const char *mark = cmd == MARK_LIGHTS_OFF ? "room_lights_off" : cmd == MARK_LIGHTS_ON ? "room_lights_on" :
+                       cmd == MARK_STATION_OFF ? "station_off" : cmd == MARK_STATION_ON ? "station_on" : "alignment_checked";
+    char text[sizeof g_shm->bookmark] = {};
+    if ((cmd == MARK_STATION_OFF || cmd == MARK_STATION_ON) && s.nst > 0) {
+      const auto &st = s.st[g_bookmark_station % s.nst];
+      snprintf(text, sizeof text, "%s serial=%s channel=%d", mark, st.serial, st.channel);
+    } else {
+      snprintf(text, sizeof text, "%s", mark);
+    }
+    memcpy(g_shm->bookmark, text, sizeof text);
+    cmd = QLHS_CMD_BOOKMARK;
+  }
   g_shm->cmd = cmd;
   MemoryBarrier();
   InterlockedIncrement((volatile LONG *)&g_shm->cmd_seq);

@@ -282,6 +282,7 @@ bool HeadsetLink::Session(const Found &f) {
     failed_ip_.clear();
   }
   sync_->HeadsetReset();
+  rec_(QpcNow(), "D connection_reset clock_cleared=1 waiting_cleared=1");
   std::string in;
   in.reserve(1 << 20);
   size_t calib_need = 0;
@@ -323,7 +324,7 @@ bool HeadsetLink::Session(const Found &f) {
         std::string json = in.substr(pos, calib_need);
         pos += calib_need;
         calib_need = 0;
-        if (sync_->SetCalibration(json, &err)) {
+        if (sync_->SetCalibration(json, &err, rx)) {
           have_calib = true;
           log_("camera calibration: " + calib_name.substr(0, calib_name.find('/')));  // the kind, not the device's id
         } else {
@@ -379,6 +380,7 @@ bool HeadsetLink::Session(const Found &f) {
             }
           }
           log_(model() + ": firmware " + fw() + ", module " + field("module"));
+          sync_->Metadata(rx, "headset_hello", line);
           if (!fits) {  // reached straight over TCP (no discovery): the address of another headset
             if (skipped_ != serial()) log_(model() + " at " + f.ip + " isn't SteamVR's headset (a " + fam + "): not used");
             skipped_ = serial();

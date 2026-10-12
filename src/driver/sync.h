@@ -13,6 +13,7 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
@@ -22,9 +23,11 @@
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "mathx.h"
+#include "telemetry.h"
 
 using LogFn = std::function<void(const std::string &)>;
 using X4 = std::array<double, 4>;  // yaw, tx, ty, tz
@@ -62,6 +65,7 @@ constexpr int kLampPx = 20;             // blobs this big are steady lights (the
 constexpr double kPoseWait = 0.1;       // s
 constexpr double kFrozen = 10.0;        // s: SteamVR's headset this still while the cameras see the room move
 constexpr double kKeep = 600.0;         // s of rays kept
+constexpr double kRecPoses = 30.0;      // s of head poses a recording starts with
 constexpr double kMoved = 0.25;         // m: SteamVR has a measured station this far off: it was moved
 constexpr double kMaxRot = 3.0;         // deg: the anchor turned this much against the reference
 // an automatic frame's layout fit: a station kMoved off against the others, no fit within kMoved, or the frame tilted
@@ -128,6 +132,7 @@ class Optics {
   std::string Unused() const;  // "0, 1": the calibrated cameras left out, "" for none
   const std::string &device() const { return device_; }       // "Seacliff" (Quest Pro), "Eureka" (Quest 3), ...
   bool exact_time() const { return exact_time_; }  // frame times are the frames' own, no poll lag to take off
+  void Trace(double now, const TraceFn &trace) const;  // recordings: the cameras as parsed
 
  private:
   CamCal cams_[kMaxCam];
@@ -162,6 +167,7 @@ class Clock {
   bool Map(double hs, double &pc);
   double rtt() const { return rtt_; }
   void Clear() { env_.clear(); has_ = false; dirty_ = false; rtt_ = 0; }
+  void Trace(double now, const TraceFn &trace) const;  // recordings: the fit and its bins
 
  private:
   struct E { double hs, d, rtt; };
@@ -183,6 +189,8 @@ class PoseHist {
   bool Still(double t, double span = 2.0, double rot = 0.1, double pos = 0.002) const;
   bool Speed(double t, double &w, double span = 0.08) const;  // deg/s
   bool Latest(V3 &p, double *t = nullptr) const;
+  void TraceBracket(double t, double &before, double &after, double &latest) const;  // recordings: the poses around t
+  void TraceHistory(double now, const TraceFn &trace) const;                       // ... all those kept
   int brk_id() const { return brk_id_; }
   double brk_t() const { return brk_t_; }
   std::string brk_what() const { std::lock_guard<std::mutex> g(m_); return brk_what_; }
@@ -311,6 +319,7 @@ class Solver {
   bool starved() const { return starved_; }
   int resets() const { return resets_; }
   X4 x() const { return x_; }
+  void TraceHistory(double now, const TraceFn &trace) const;  // recordings: the state a recording starts from, rays and all
   // stations (sorted by serial) as the solver uses them
   void Stations(std::vector<std::string> &keys, std::vector<V3> &S, std::vector<V3> &Z) const;
   bool measured(const std::string &serial) const { return fix_.count(serial) && !stale_.count(serial); }
@@ -429,6 +438,7 @@ struct SyncConfig {
   bool arrival_clock = false;  // old logs: no round trips, fixed EXPO
   bool learn_timing = true;
   bool learn_grid = false;     // tools: learn the frame period even on a Quest Pro
+  bool lossless_record = false;  // tools: a full record queue makes Rec wait, not drop (the driver must never wait)
   bool shared_up = true;       // align by a turn about the vertical and a shift alone (Frame); false: tilt too, levelled
 };
 
@@ -439,7 +449,7 @@ class Sync {
   Sync(SyncConfig cfg, LogFn log);
   ~Sync();
   // headset
-  bool SetCalibration(const std::string &json, std::string *err);
+  bool SetCalibration(const std::string &json, std::string *err, double pc = 0);
   void OnLine(double pc, const char *line);                         // lhsight lines
   void OnPing(double pc_send, double pc_recv, double hs) { std::lock_guard<std::mutex> g(net_); clock_.AddPing(pc_send, pc_recv, hs); }
   void HeadsetReset();                                              // new connection: new clock, grid
@@ -485,9 +495,11 @@ class Sync {
     std::vector<V3> Z;
     solver_.Stations(keys, S, Z);
   }
-  // recording: every input as log records (qlhs_replay reads them)
+  // recording: every input as log records (qlhs_replay reads them), and diagnostics in D and J records (docs/recording.md)
   void SetRecord(FILE *f);
   void Rec(double t, const char *fmt, ...);
+  void Metadata(double now, const std::string &key, const std::string &value);  // a J record, repeated by Snapshot
+  void Snapshot(double now);  // the state a recording starts from: calibration, saved files, clock, poses, rays
   bool recording() const { return recording_; }
   const PoseHist &poses() const { return poses_; }
 
@@ -497,6 +509,7 @@ class Sync {
   std::mutex net_;  // headset-side state (optics, clock, grid, timing records)
   Optics optics_;
   bool have_optics_ = false;
+  std::string calibration_;  // as the headset sent it, for recordings
   Clock clock_;
   FrameGrid grid_;
   bool grid_quest_ = true;             // a Quest's frame grid (otherwise learned)
@@ -529,9 +542,13 @@ class Sync {
   long img_moved_ = 0, img_still_ = 0;  // under net_: of those, while SteamVR's headset stands still
   // under net_: short frames waiting for their head pose (kPoseWait), in arrival order
   struct Spot { int x10, y10, npx, peak; };
-  struct Shot { double pc, t, hg, grid_pc; int cam; bool have_lag; std::vector<Spot> bl; };
+  struct Shot { double pc, t, hg, grid_pc; int cam; bool have_lag; std::vector<Spot> bl; unsigned seq; };
   std::deque<Shot> waiting_;
   void Use(const Shot &f);  // under net_
+  // recordings: what became of each blob of a frame (reason: why it wasn't given to the solver, null: it was); R, p:
+  // the head pose, for the rays in the world
+  void TraceSpots(const Shot &f, const char *reason, double speed, const M3 *R = nullptr, const V3 *p = nullptr);
+  double processing_pc_ = 0;  // under net_: when Use runs, for the recording
   double still_since_ = -1;
   bool frozen_said_ = false;
   double rate_t_ = 0, cam_fps_ = 0, spot_rate_ = 0, sight_rate_ = 0;
@@ -542,7 +559,20 @@ class Sync {
   int sum_n_ = 0;
   std::mutex rec_m_;
   FILE *rec_ = nullptr;
+  // records are queued and written by a thread of their own, so the driver's hooks never wait for the disk; a queue
+  // over kRecQueue bytes drops records, and the file says how many (D record_loss)
+  static constexpr size_t kRecQueue = 64u << 20;
+  std::condition_variable rec_cv_;
+  std::thread rec_writer_;
+  std::deque<std::string> rec_queue_;
+  size_t rec_bytes_ = 0;
+  uint64_t rec_dropped_ = 0;
+  long long rec_last_ns_ = 0;
+  bool rec_stopping_ = false;
   std::atomic<bool> recording_{false};
+  std::mutex meta_m_;
+  std::map<std::string, std::string> metadata_;  // J records for Snapshot, from the driver (settings, devices)
+  double last_transform_trace_ = -1e18;
   X4 saved_x_{};  // what state.json holds: rewritten only when the alignment moves
   std::map<std::string, V3> saved_cs_;
   std::map<std::string, double> saved_timings_;

@@ -59,6 +59,7 @@ static void Log(const std::string &s) {
     fflush(g_logf);
   }
   PushStatusLog(s);
+  if (g_sync) g_sync->Rec(QpcNow(), "J event %s", JsonString(s).c_str());  // the recording keeps what the log said
 }
 
 static std::string Fmt(const char *fmt, ...) {
@@ -120,9 +121,13 @@ struct StationPose {
   std::atomic<uint32_t> seq;
   double p[3];
   double q[4];
+  // what SteamVR last said of a base station, for the recording (D station_health)
+  std::atomic<int> health_flags{0}, health_result{0};
+  std::atomic<double> health_updated{0}, health_valid{0};
 };
 static StationPose g_dev[vr::k_unMaxTrackedDeviceCount];
 static std::atomic<long long> g_hooked{0}, g_moved{0};
+static std::atomic<long long> g_pose_recorded[vr::k_unMaxTrackedDeviceCount];
 
 static vr::HmdQuaternion_t Mul(const vr::HmdQuaternion_t &a, const vr::HmdQuaternion_t &b) {
   return {a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z, a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
@@ -148,21 +153,53 @@ static void RawPose(const vr::DriverPose_t &p, double pos[3], vr::HmdQuaternion_
   q = Mul(Mul(p.qWorldFromDriverRotation, p.qRotation), p.qDriverFromHeadRotation);
 }
 
+// A device's pose as it came and as it left, for the recording: at most every 10 ms per device. Where the pose is in the
+// world is WorldFromDriver (this driver's moving of it) and the driver's own local part; both are kept.
+static void RecordDevicePose(uint32_t id, const vr::DriverPose_t &p, const Xf &xf, bool applied, double arrival) {
+  if (!g_sync || !g_sync->recording()) return;
+  long long ns = (long long)(arrival * 1e9), old = g_pose_recorded[id].load();
+  if (ns - old < 10000000 || !g_pose_recorded[id].compare_exchange_strong(old, ns)) return;
+  double raw[3];
+  vr::HmdQuaternion_t rq;
+  RawPose(p, raw, rq);
+  V3 rp{raw[0], raw[1], raw[2]}, out = rp;
+  Quat q{rq.w, rq.x, rq.y, rq.z}, oq = q;
+  if (applied) { out = ToM3(xf.q) * rp + V3{xf.t[0], xf.t[1], xf.t[2]}; oq = xf.q * q; }
+  g_sync->Rec(arrival, "D device_pose dev=%u serial=%s class=%d kind=%d sample_t=%.9f arrival=%.9f offset_s=%.9f connected=%d valid=%d result=%d applied=%d raw_p=%.9f,%.9f,%.9f raw_q=%.9f,%.9f,%.9f,%.9f out_p=%.9f,%.9f,%.9f out_q=%.9f,%.9f,%.9f,%.9f xf_q=%.9f,%.9f,%.9f,%.9f xf_t=%.9f,%.9f,%.9f world_q=%.9f,%.9f,%.9f,%.9f world_t=%.9f,%.9f,%.9f local_q=%.9f,%.9f,%.9f,%.9f local_t=%.9f,%.9f,%.9f",
+      id, g_dev[id].serial, g_dev[id].cls, g_kind[id].load(), arrival + p.poseTimeOffset, arrival, p.poseTimeOffset,
+      p.deviceIsConnected, p.poseIsValid, (int)p.result, applied, rp.x, rp.y, rp.z, q.w, q.x, q.y, q.z, out.x, out.y, out.z,
+      oq.w, oq.x, oq.y, oq.z, xf.q.w, xf.q.x, xf.q.y, xf.q.z, xf.t[0], xf.t[1], xf.t[2], p.qWorldFromDriverRotation.w,
+      p.qWorldFromDriverRotation.x, p.qWorldFromDriverRotation.y, p.qWorldFromDriverRotation.z,
+      p.vecWorldFromDriverTranslation[0], p.vecWorldFromDriverTranslation[1], p.vecWorldFromDriverTranslation[2],
+      p.qRotation.w, p.qRotation.x, p.qRotation.y, p.qRotation.z, p.vecPosition[0], p.vecPosition[1], p.vecPosition[2]);
+}
+
 static bool Apply(uint32_t id, vr::DriverPose_t &p) {
   g_hooked.fetch_add(1, std::memory_order_relaxed);
   if (g_off.load(std::memory_order_relaxed) || id >= vr::k_unMaxTrackedDeviceCount) return false;
   int kind = g_kind[id].load(std::memory_order_relaxed);
+  double callback_pc = QpcNow();
   if (kind == kHmd) {
+    RecordDevicePose(id, p, Xf{}, false, callback_pc);
     if ((int)id == g_hmd.load(std::memory_order_relaxed) && p.poseIsValid && g_sync) {
       double pos[3];
       vr::HmdQuaternion_t q;
       RawPose(p, pos, q);
-      g_sync->OnHmdPose(QpcNow() + p.poseTimeOffset, Quat{q.w, q.x, q.y, q.z}, V3{pos[0], pos[1], pos[2]});
+      g_sync->OnHmdPose(callback_pc + p.poseTimeOffset, Quat{q.w, q.x, q.y, q.z}, V3{pos[0], pos[1], pos[2]});
     }
     return false;
   }
-  if (kind != kLighthouse) return false;
+  if (kind != kLighthouse) {
+    // controllers SteamVR tracks some other way (a headset's own): what a lighthouse device is compared with
+    if (kind == kOther && g_dev[id].cls == vr::TrackedDeviceClass_Controller) RecordDevicePose(id, p, Xf{}, false, callback_pc);
+    return false;
+  }
   StationPose &d = g_dev[id];
+  if (d.cls == vr::TrackedDeviceClass_TrackingReference) {
+    d.health_flags = (p.poseIsValid ? 1 : 0) | (p.deviceIsConnected ? 2 : 0);
+    d.health_result = (int)p.result;
+    d.health_updated = callback_pc;
+  }
   // a base station's pose is kept only while valid: SteamVR hands out zero poses while it starts and stops (a NaN
   // reference frame, and the measured station "408 cm away")
   if (d.cls == vr::TrackedDeviceClass_TrackingReference && p.poseIsValid && p.deviceIsConnected &&
@@ -173,6 +210,7 @@ static bool Apply(uint32_t id, vr::DriverPose_t &p) {
     double qq = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z;
     if (qq > 0.9 && qq < 1.1 && std::isfinite(pos[0] + pos[1] + pos[2])) {
       d.seq.fetch_add(1, std::memory_order_acq_rel);
+      d.health_valid = callback_pc;
       memcpy(d.p, pos, sizeof pos);
       d.q[0] = q.w; d.q[1] = q.x; d.q[2] = q.y; d.q[3] = q.z;
       d.seq.fetch_add(1, std::memory_order_acq_rel);
@@ -185,13 +223,15 @@ static bool Apply(uint32_t id, vr::DriverPose_t &p) {
     vr::HmdQuaternion_t q;
     RawPose(p, pos, q);
     if (std::isfinite(pos[0] + pos[1] + pos[2])) {
-      double t = QpcNow() + p.poseTimeOffset;
+      double t = callback_pc + p.poseTimeOffset;
       g_sync->OnBodyPose((int)id, t, V3{pos[0], pos[1], pos[2]});
       if (g_gravity) g_gravity->OnPose((int)id, t, V3{pos[0], pos[1], pos[2]}, Quat{q.w, q.x, q.y, q.z});
     }
   }
   Xf x;
-  if (!ReadXf(x)) return false;
+  bool active = ReadXf(x);
+  RecordDevicePose(id, p, x, active, callback_pc);
+  if (!active) return false;
   vr::HmdQuaternion_t xq{x.q.w, x.q.x, x.q.y, x.q.z};
   double wt[3];
   Rotate(xq, p.vecWorldFromDriverTranslation, wt);
@@ -363,6 +403,10 @@ class Provider : public vr::IServerTrackedDeviceProvider {
       vr::ETrackedPropertyError e = vr::TrackedProp_Success;
       int32_t cls = props->GetInt32Property(c, vr::Prop_DeviceClass_Int32, &e);
       std::string serial = GetStr(c, vr::Prop_SerialNumber_String), model = GetStr(c, vr::Prop_ModelNumber_String);
+      Copy(g_dev[i].serial, sizeof g_dev[i].serial, serial);  // all devices, for the recording
+      g_dev[i].cls = cls;
+      g_sync->Metadata(QpcNow(), "device." + std::to_string(i),
+                       Fmt("serial=%s model=%s system=%s class=%d", serial.c_str(), model.c_str(), sys.c_str(), cls));
       if (cls == vr::TrackedDeviceClass_HMD && sys == "lighthouse" && g_hmd.load() < 0) {  // an Index, a Vive, ...
         SetWired(sys, model);
         g_kind[i] = kOther;  // not moved: its own lighthouse tracking is the truth
@@ -465,7 +509,8 @@ class Provider : public vr::IServerTrackedDeviceProvider {
   std::mutex hmd_m_;
   std::string hmd_model_, hmd_system_;
   std::string receiver_[vr::k_unMaxTrackedDeviceCount];
-  double last_gravity_ = 0;
+  double last_gravity_ = 0, last_health_ = 0;
+  std::map<std::string, int> health_seen_;
   std::atomic<bool> wired_{false};  // SteamVR's headset is wired (not streamed): everything here stays off
   bool any_hmd_ = false, recording_ = false, overlay_started_ = false, steady_ = true, rel_done_ = true;
   bool shared_up_ = true;  // Sync's: yaw and shift alone, nothing to level
@@ -494,10 +539,14 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     s->GetString(kSection, "headset", pref, sizeof pref, &e);
     if (e == vr::VRSettingsError_None) link_->SetPreferred(pref);
     bool grav = s->GetBool(kSection, "gravity", &e);  // levelling by resting devices' gravity (gravity.h); on unset
-    g_gravity->SetEnabled(!shared_up_ && (e != vr::VRSettingsError_None || grav));
+    bool gravity = !shared_up_ && (e != vr::VRSettingsError_None || grav);
+    g_gravity->SetEnabled(gravity);
     bool steady = s->GetBool(kSection, "steadyStations", &e);  // base station moves averaged (relations.h); on unset
     steady_ = e != vr::VRSettingsError_None || steady;
     g_rel->SetEnabled(steady_);
+    g_sync->Metadata(QpcNow(), "driver_settings",
+                     Fmt("anyHmd=%d sharedUp=%d gravity=%d steadyStations=%d host=%s headset=%s", any_hmd_, shared_up_,
+                         gravity, steady_, hosts, pref));
     bool rec = s->GetBool(kSection, "record", &e);
     SetRecording(e == vr::VRSettingsError_None && rec);
   }
@@ -506,6 +555,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     if (on == recording_) return;
     recording_ = on;
     if (!on) {
+      g_sync->Rec(QpcNow(), "D record_end complete=1");
       g_sync->SetRecord(nullptr);
       Log("recording off: " + Sync::Describe(rec_spots_, g_sync->spots()));
       return;
@@ -530,6 +580,11 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     g_sync->SetRecord(f);
     rec_spots_ = g_sync->spots();
     g_sync->Rec(QpcNow(), "I QuestLHSync recording (qlhs_replay reads it)");
+    double now = QpcNow();
+    g_sync->Metadata(now, "driver_version", QLHS_RELEASE);
+    g_sync->Metadata(now, "headset", "serial=" + link_->serial() + " model=" + link_->model() + " firmware=" + link_->fw() +
+                                         " address=" + link_->addr());
+    g_sync->Snapshot(now);
     Log(std::string("recording to recordings\\") + b);
   }
 
@@ -580,6 +635,21 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     }
     g_sync->SetStationsRaw(raw);
     g_sync->SetChannels(chans);
+    double now = QpcNow();
+    if (g_sync->recording() && now - last_health_ >= 1) {  // what SteamVR says of each base station, once a second
+      last_health_ = now;
+      for (uint32_t i = 0; i < vr::k_unMaxTrackedDeviceCount; i++) {
+        if (g_kind[i].load() != kLighthouse || g_dev[i].cls != vr::TrackedDeviceClass_TrackingReference) continue;
+        StationPose &d = g_dev[i];
+        int flags = d.health_flags.load(), result = d.health_result.load(), state = flags | (result << 2);
+        bool changed = !health_seen_.count(d.serial) || health_seen_[d.serial] != state;
+        health_seen_[d.serial] = state;
+        double updated = d.health_updated.load(), valid = d.health_valid.load();
+        g_sync->Rec(now, "D station_health serial=%s device=%u channel=%d connected=%d valid=%d result=%d update_age_s=%.9f valid_pose_age_s=%.9f supplied_to_solver=%d transition=%d pose_seq=%u",
+                    d.serial, i, d.channel.load(), (flags & 2) != 0, (flags & 1) != 0, result, updated ? now - updated : -1,
+                    valid ? now - valid : -1, raw.count(d.serial) != 0, changed, d.seq.load());
+      }
+    }
   }
 
   void Commands() {
@@ -593,6 +663,16 @@ class Provider : public vr::IServerTrackedDeviceProvider {
       case QLHS_CMD_RECORD_ON: SetRecording(true); break;
       case QLHS_CMD_RECORD_OFF: SetRecording(false); break;
       case QLHS_CMD_RECALIBRATE: g_sync->ForceRecalibrate(); break;
+      case QLHS_CMD_BOOKMARK: {  // a mark the user put in the recording (dashboard: lights, a station switched, ...)
+        char text[sizeof g_st->bookmark];
+        memcpy(text, g_st->bookmark, sizeof text);
+        text[sizeof text - 1] = 0;
+        if (g_sync->recording()) {
+          g_sync->Rec(QpcNow(), "M %s", JsonString(text).c_str());
+          Log(std::string("bookmark: ") + text);
+        }
+        break;
+      }
     }
   }
 
@@ -642,6 +722,9 @@ class Provider : public vr::IServerTrackedDeviceProvider {
       t->st[i].measured = e.measured;
       t->st[i].last_seen = e.last_seen;
       t->st[i].dist = e.dist;
+      t->st[i].channel = 0;
+      for (const auto &d : g_dev)
+        if (e.serial == d.serial) { t->st[i].channel = d.channel.load(); break; }
     }
     t->locked = s.locked;
     t->cond = s.cond;
