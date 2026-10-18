@@ -11,6 +11,7 @@
 #include <limits>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "json.h"
 
@@ -884,6 +885,8 @@ void Solver::Reset(const X4 &x) {
   anchor_ = x; has_anchor_ = true;
   id_said_.clear();
   last_id_ = -1e18;  // a new alignment: its stations' rotors are checked at the next step
+  prior_init_ = false;  // ... and its kept rates start again
+  prior_.clear();
 }
 
 void Solver::Clear() {
@@ -900,6 +903,8 @@ void Solver::Clear() {
   starved_ = false;
   amb_state_ = 0;
   kept_said_ = -1e18;
+  prior_init_ = false;
+  prior_.clear();
 }
 
 void Solver::Add(double t, V3 o, V3 d, double gt, int cam, bool bright) {
@@ -1524,6 +1529,7 @@ bool Solver::Acquire(double now, X4 &best, int &bs, int &tight) {
   CheckMirror(best, bs, S, Z, r, t, now);
   acq_x_ = best; has_acq_x_ = true;
   std::vector<int> c;
+  Support(best, S, Z, t, INLIER, c);
   Support(best, S, Z, t, TIGHT_DEG, c);
   tight = Score(c);
   return true;
@@ -1655,6 +1661,7 @@ void Solver::PoseBreak(double t) {
   brk_ = since_ = std::max(since_, t);
   last_acq_ = -1e18;
   has_acq_x_ = false;
+  prior_init_ = false;  // the sightings its rates were counted on are gone: from the ones that are left
 }
 
 // ================================================================ station identity
@@ -2147,6 +2154,52 @@ void Solver::CheckLayout(const std::vector<std::string> &keys, const std::vector
   }
 }
 
+// x_'s support in the last ACQ_WIN s, per station, in (head, direction) cells; the cells each station was in view of
+// (facing it, inside a camera's image) in the same time; and the support made up to the cells the alignment had earned
+// it over (see EvStat). Frames the solver doesn't use never reach frames_, and those that have the station out of view
+// count for nothing: looking away leaves the support as it was.
+int Solver::Evidence(double now, const std::vector<std::string> &keys, const std::vector<V3> &S, const std::vector<V3> &Z,
+                     std::map<std::string, EvStat> &out) {
+  out.clear();
+  if (!has_x_ || S.empty() || !in_image_) return 0;
+  const double t0 = std::max(now - ACQ_WIN, since_);
+  Rays t = Thin(Bright(GetRays(t0)));
+  std::vector<int> sup;
+  Support(x_, S, Z, t, INLIER, sup);
+  std::vector<V3> P, Zq;
+  Predict(x_, S, Z, P, Zq);
+  std::vector<std::unordered_set<uint64_t>> view(keys.size());
+  {
+    std::lock_guard<std::mutex> g(m_);
+    for (size_t i = frames_.size(); i-- > 0;) {
+      const CamFrame &f = frames_[i];
+      if (f.t < t0 - 1) break;
+      if (f.t < t0 || f.t > now) continue;
+      for (size_t k = 0; k < keys.size(); k++) {
+        V3 U = P[k] - f.o;
+        double d = norm(U);
+        if (!(d > 0.1) || !(dot(U, Zq[k]) >= 0.2 * d) || !in_image_(f.cam, T(f.R) * (U * (1 / d)))) continue;
+        view[k].insert((uint64_t)CellHash()(KeyOf(f.o, U * (1 / d))));
+      }
+    }
+  }
+  std::vector<int> padded(keys.size());
+  for (size_t k = 0; k < keys.size(); k++) {
+    EvStat &e = out[keys[k]];
+    e.cells = (int)view[k].size();
+    e.support = std::min(sup[k], e.cells);  // a hit's cell and the station's cell may differ by one step
+    sup[k] = e.support;
+    auto &kept = prior_[keys[k]];
+    if (!prior_init_ || e.cells >= kept.first) kept = {e.cells, e.support};  // enough looked at: the window speaks for itself
+    e.prior_cells = kept.first;
+    e.prior_support = kept.second;
+    double made_up = e.cells < kept.first && kept.first > 0 ? (double)(kept.first - e.cells) * kept.second / kept.first : 0;
+    e.padded = sup[k] + made_up;
+    padded[k] = (int)std::lround(e.padded);
+  }
+  prior_init_ = true;
+  return Score(padded);
+}
 // call ~1 Hz. The solver's clock is the newest sighting: with nothing new seen nothing ages out or is refitted
 StepStat Solver::Step(double /*now*/) {
   std::vector<std::string> keys;
@@ -2159,7 +2212,7 @@ StepStat Solver::Step(double /*now*/) {
   }
   if (!(newest > seen_)) {
     StepStat st = has_stat_ ? stat_ : StepStat();
-    st.jump = false; st.has_acq = false; st.cond = false;
+    st.jump = false; st.has_acq = false; st.cond = false; st.ev.clear();
     stat_ = st; has_stat_ = true;
     return st;
   }
@@ -2228,8 +2281,10 @@ StepStat Solver::Step(double /*now*/) {
     last_acq_ = now;
     X4 xa;
     int sa, tight;
+    // the alignment in force: its support of the last minute, made up for the stations it was out of view of
+    int cur_ev = has_x_ ? Evidence(now, keys, S, Z, st.ev) : 0;
     if (Acquire(now, xa, sa, tight)) {
-      int cur = has_x_ ? ThinnedScore(x_, now) : 0;
+      int cur = has_x_ ? std::max(ThinnedScore(x_, now), cur_ev) : 0;
       st.has_acq = true; st.acq_sa = sa; st.acq_cur = cur; st.acq_tight = tight;
       // the mirror check's flip has the worn devices for evidence as well: half the support will do. A fit far off the
       // current one (four stations in a square fit about as well turned by 90 deg) goes by the worn or held devices
@@ -2254,6 +2309,7 @@ StepStat Solver::Step(double /*now*/) {
                  xa[2], xa[3], sa, tight, TIGHT_DEG, cur, acq_forced_ ? ", by the mirror check" : ""));
         Reset(xa);
         since_ = brk_;
+        Evidence(now, keys, S, Z, st.ev);  // its rates, from what it was accepted on
       }
     }
   }
@@ -3850,6 +3906,9 @@ Transform Sync::Tick(double now) {
           st.has_med ? st.med : NAN);
       for (const auto &s : st.per)
         Rec(now, "D lock_station serial=%s inliers=%d last=%.9f", s.first.c_str(), s.second, st.last.count(s.first) ? st.last[s.first] : -1);
+      for (const auto &s : st.ev)
+        Rec(now, "D lock_evidence serial=%s view_cells=%d support=%d kept_cells=%d kept_support=%d padded=%.2f", s.first.c_str(),
+            s.second.cells, s.second.support, s.second.prior_cells, s.second.prior_support, s.second.padded);
       Rec(now, "D layout layout=%d registered=%zu reference=%zu ok=%d rotation_deg=%.6f miss_m=%.9f left=%s level_deg=%.6f gravity_deg=%.6f",
           frame_.layout(), raw.size(), sfile_.ref.size(), frame_.ok(), frame_.deg(), frame_.miss(),
           frame_.left().empty() ? "none" : frame_.left().c_str(), RotDeg(sfile_.level), RotDeg(frame_.gravity()));

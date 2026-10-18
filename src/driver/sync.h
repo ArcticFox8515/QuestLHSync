@@ -271,6 +271,11 @@ class Frame {
 };
 
 // ---------------------------------------------------------------- solver
+struct EvStat {  // Solver::Evidence: a station's in-view and support cells (recent, kept) and the support made up to the kept
+  int cells = 0, support = 0, prior_cells = 0, prior_support = 0;
+  double padded = 0;
+};
+
 struct StepStat {
   int n = 0;
   bool has_med = false, has_per = false, jump = false, has_acq = false, cond = false;
@@ -278,6 +283,7 @@ struct StepStat {
   std::map<std::string, int> per;
   std::map<std::string, double> last;  // newest inlier sighting per station
   int acq_sa = 0, acq_cur = 0, acq_tight = 0;
+  std::map<std::string, EvStat> ev;  // when the acquisition was weighed: each station's evidence for the current alignment
 };
 
 extern FILE *g_ray_dump;  // tools only (qlhs_replay --rays): every sighting's ray and head pose
@@ -288,6 +294,13 @@ class Solver {
   static constexpr int ACQ = 12, TIGHT_N = 6;
   static constexpr double MIN_CONFIDENCE = 0.2;  // a sighting counts as a credible dot at this CandidateTracker confidence
   static constexpr double TIGHT_DEG = 0.2, FSCALE = 0.003;
+  // What each station's support is worth for the alignment in force when the station is out of view. Support is counted
+  // over the last ACQ_WIN s; in that time a station may have been in view of few cells (looking away), and the rest of
+  // the window says nothing of it. So per station the alignment keeps the in-view cells and the support cells it had
+  // earned (a rate), and the recent support is made up to that many cells at that rate. Whenever the recent window
+  // holds as many in-view cells as were kept, it replaces them: a station still where it was keeps its rate current,
+  // one that is not drags the rate down by being looked at, and only then. (EvStat)
+
   static constexpr double SIG_YAW = 0.5 / kDeg, SIG_T = 0.05, SIG_R = 0.1 / kDeg, COND_YAW = 0.1 / kDeg, COND_T = 0.01;
   // the level: a tilt step of the reference frame is fitted with a weak prior (SIG_LEVEL) and kept only when the
   // sightings pin it (COND_LEVEL, like COND_YAW) and at least LEVEL_STATIONS stations hold LEVEL_CELLS inlier cells
@@ -387,7 +400,11 @@ class Solver {
   double DimGate() const { return starved_ ? INLIER : -1; }
   int amb_state_ = 0;        // the mirror check's last outcome, logged when it changes
   double kept_said_ = -1e18;  // the last log of a far acquisition the worn devices turned down
-
+  std::map<std::string, std::pair<int, int>> prior_;  // per station: in-view cells, support cells kept for x_
+  bool prior_init_ = false;
+  // x_'s support per station, made up for the cells out of view (see EvStat); the score of that. Updates the kept rates
+  int Evidence(double now, const std::vector<std::string> &keys, const std::vector<V3> &S, const std::vector<V3> &Z,
+               std::map<std::string, EvStat> &out);
   Rays GetRays(double t0);
   void Support(const X4 &x, const std::vector<V3> &S, const std::vector<V3> &Z, const Rays &r, double gate, std::vector<int> &cnt) const;
   static int Score(const std::vector<int> &c);
