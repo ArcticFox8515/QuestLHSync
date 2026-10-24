@@ -92,6 +92,14 @@ constexpr double kSlewStill = 0.005, kSlewTurn = 0.0005, kSlewWalk = 0.05;
 constexpr double kJumpApply = 0.25;     // m: bigger corrections apply at once
 // levelling (Sync::LevelStep) waits this long after an acquisition, and wants the worn or held devices this close
 constexpr double kLevelSettle = 5.0, kLevelBody = 1.0;  // s, m
+// the level is a constant (SteamVR's frame as it was first seen, against the headset's gravity), read off five
+// minutes of sightings at a time: a reading every kLevelEvery s, the level the mean of the last kLevelMemory (looked
+// at every 10 s for kLevelJump)
+constexpr double kLevelEvery = 60.0;
+constexpr int kLevelMemory = 60;
+// unless SteamVR re-solves its base stations under the frame and the level moves with them: a reading this far (deg)
+// from the mean is no scatter, and the mean starts over from it
+constexpr double kLevelJump = 0.6;
 // channel check (Solver::CheckIdentity): every kIdEvery s, and at the step after a new alignment. The stations are
 // mixed up when their sightings follow each other's rotor periods better than their own by kSwapGain in all; a place's
 // sightings name a rotor when they follow it by kNamed more than any other; and the alignment with the stations where
@@ -106,6 +114,16 @@ constexpr double kBodyNear = 1.0, kBodyGap = 1.0;  // m
 // ... or their motion does (Sync::BodyMotion): when the head went kBodyMoved, and they follow it one way by kBodyCorr
 // and the other way not (a fit and its mirror move them opposite ways)
 constexpr double kBodyMoved = 2.0, kBodyCorr = 0.2;  // m, correlation
+// the height offset: both spaces stand on the floor, so a moved headset space turns and slides but keeps its height
+// (sessions with several moves: 2.06-2.23 m; wrong fits that lamps held: 0.75-1.74 m). How long the fit held each
+// height (kHeightBin steps) while locked and pinned is kept; from kHeightKeep s on the most-held one, a candidate more
+// than kHeightTol off it takes over only with the worn devices for it, and a current fit that far off gives way to a
+// candidate at it. (Wrong fits come back alike, so candidates agreeing on a new height say nothing of the floor.)
+constexpr double kHeightBin = 0.05, kHeightTol = 0.2, kHeightKeep = 120.0;  // m, m, s
+// an HMD pose break across less than this is the headset space moving (a floor set anew moves the kept height with it);
+// across more, the floor may have been set anew while the poses stopped (the boundary redone), and the kept height is
+// forgotten
+constexpr double kBrkJumpGap = 0.2;  // s
 
 double RotorPeriod(int channel);  // s, a 2.0 base station on channel 1..16, else 0
 constexpr double kUpward = 0.1;        // a camera whose axis climbs this much (of 1) looks up: the Frame's upper pair
@@ -134,12 +152,15 @@ class Optics {
   bool Used(int cam) const { return cam >= 0 && cam < kMaxCam && cams_[cam].valid && cams_[cam].use; }  // sightings count
   std::string Unused() const;  // "0, 1": the calibrated cameras left out, "" for none
   const std::string &device() const { return device_; }       // "Seacliff" (Quest Pro), "Eureka" (Quest 3), ...
+  enum Headset { kQuest, kFrame, kGalaxyXR };
+  Headset headset() const { return headset_; }     // whose calibration it is
   bool exact_time() const { return exact_time_; }  // frame times are the frames' own, no poll lag to take off
   void Trace(double now, const TraceFn &trace) const;  // recordings: the cameras as parsed
 
  private:
   CamCal cams_[kMaxCam];
   std::string device_;
+  Headset headset_ = kQuest;
   bool exact_time_ = false;
   bool LoadFrame(const JVal &root, std::string *err);
 };
@@ -197,6 +218,8 @@ class PoseHist {
   int brk_id() const { return brk_id_; }
   double brk_t() const { return brk_t_; }
   std::string brk_what() const { std::lock_guard<std::mutex> g(m_); return brk_what_; }
+  // the last break's gap (s) and how far up the head jumped across it (m)
+  void brk_jump(double &gap, double &dy) const { std::lock_guard<std::mutex> g(m_); gap = brk_gap_; dy = brk_dy_; }
   void Clear() { std::lock_guard<std::mutex> g(m_); i_ = 0; pend_ = 0; }
 
  private:
@@ -204,7 +227,7 @@ class PoseHist {
   uint64_t i_ = 0;
   mutable std::mutex m_;
   std::atomic<int> brk_id_{0};
-  double brk_t_ = 0;
+  double brk_t_ = 0, brk_gap_ = 0, brk_dy_ = 0;
   std::string brk_what_;
   uint64_t pend_ = 0;  // a jump waiting for the poses after it: the index of the first pose past it
   bool Find(double t, uint64_t &i) const;  // newest index with time <= t (caller holds m_)
@@ -220,6 +243,7 @@ struct StationsFile {
   V3 anchor_p;
   M3 anchor_R;
   M3 level;  // automatic frames: turns the frame level with the headset's gravity (Solver::Level)
+  int level_n = 0;  // how many of the cameras' readings the level is the mean of (Sync::LevelStep)
   std::map<std::string, V3> fix;  // measured positions, reference frame
   // automatic frames of three or more stations: each one's pose in the reference frame, before the level
   std::map<std::string, std::pair<V3, M3>> ref;
@@ -330,9 +354,10 @@ class Solver {
   void SetFramePeriod(double p) { frame_p_ = p; }  // s between short frames
   void AddFrame(double t, double g, int cam, V3 o, const M3 &R);  // every short frame; camera pose in Quest space
   void SetInImage(std::function<bool(int cam, V3 d)> f) { in_image_ = std::move(f); }
-  void PoseBreak(double t);
+  void PoseBreak(double t, double dy = 0);  // dy: how far up the headset space moved (m), NAN if unknown
   StepStat Step(double now);
   bool has_x() const { return has_x_; }
+  void SetDimDots(bool on) { dim_dots_ = on; }  // see dim_dots_
   bool starved() const { return starved_; }
   int resets() const { return resets_; }
   X4 x() const { return x_; }
@@ -396,7 +421,11 @@ class Solver {
   bool acq_forced_ = false;  // the last acquisition overruled the current fit by the mirror check
   bool acq_dim_ = false;     // ... was found on dim rays too (Bright): it needs twice the support
   std::atomic<bool> starved_{false};  // the recent rays are under 5% bright, of 200 or more (see Bright)
-  static bool Starved(const Rays &r);
+  bool Starved(const Rays &r) const;
+  // the Steam Frame: its cameras seldom see a base station's dot saturate (a recording: 95% of the sightings of the
+  // stations dim, while the bright spots were mostly other lights), so the dim ones always count, as in a room too light
+  // (Starved)
+  std::atomic<bool> dim_dots_{false};
   double DimGate() const { return starved_ ? INLIER : -1; }
   int amb_state_ = 0;        // the mirror check's last outcome, logged when it changes
   double kept_said_ = -1e18;  // the last log of a far acquisition the worn devices turned down
@@ -405,6 +434,10 @@ class Solver {
   // x_'s support per station, made up for the cells out of view (see EvStat); the score of that. Updates the kept rates
   int Evidence(double now, const std::vector<std::string> &keys, const std::vector<V3> &S, const std::vector<V3> &Z,
                std::map<std::string, EvStat> &out);
+  std::map<int, double> held_h_;  // s the fit held each height (kHeightBin steps), locked and pinned
+  double held_t_ = -1e18;         // the Step that last added to it
+  bool KeptHeight(double &h) const;  // the most-held height, once held kHeightKeep s
+
   Rays GetRays(double t0);
   void Support(const X4 &x, const std::vector<V3> &S, const std::vector<V3> &Z, const Rays &r, double gate, std::vector<int> &cnt) const;
   static int Score(const std::vector<int> &c);
@@ -421,7 +454,7 @@ class Solver {
   static Rays Thin(const Rays &r);
   // r's bright rays (kBright): dim ones are mostly other lights, and can make a wrong alignment look supported. All
   // of r when bright ones are under 5% of 200 or more: a room too light for the dots to saturate
-  static Rays Bright(const Rays &r);
+  Rays Bright(const Rays &r) const;
   bool Acquire(double now, X4 &best, int &bs, int &tight);
   int ThinnedScore(const X4 &x, double now);
   // 1: the lighthouse devices worn or held say a, 2: b, 0: they don't tell (da, db: their distance from the head, m;
@@ -453,6 +486,9 @@ class Timing {
 };
 
 // ---------------------------------------------------------------- the app
+// a hash of a headset's serial ("" without one): tells two of a kind apart, in file and folder names, without the serial
+std::string HeadsetId(const std::string &serial);
+
 struct SyncConfig {
   std::string dir;         // state files (stations.json, state.json)
   bool per_headset = false;    // the driver: state.json per headset (Sync::SetHeadset); the tools keep it in dir
@@ -564,9 +600,10 @@ class Sync {
   std::map<std::string, std::pair<V3, M3>> raw_;
   std::map<std::string, int> channels_;
   std::map<std::string, V3> quest_;  // saved station positions in Quest space
-  bool seeded_ = false, have_applied_ = false, paused_ = false;
+  bool seeded_ = false, have_applied_ = false, paused_ = false, locked_ = false;
   X4 applied_{};
   double last_step_ = 0, last_save_ = 0, last_s_ = 0, last_timing_ = 0, last_level_ = 0, lock_time_ = -1;
+  double level_read_ = -1e9;  // the last reading LevelStep took
   double split_said_ = -1e18;  // when a timing estimate too unsure to take was last logged
   int brk_seen_ = 0, resets_seen_ = 0;
   double last_prec_ = -1e18;

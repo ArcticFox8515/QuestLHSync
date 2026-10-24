@@ -114,6 +114,9 @@ enum Kind { kUnknown = 0, kLighthouse = 1, kOther = 2, kHmd = 3 };
 static std::atomic<int> g_kind[vr::k_unMaxTrackedDeviceCount];
 static std::atomic<int> g_hmd{-1};             // the eligible HMD's index
 static std::atomic<bool> g_off{false};         // a wired headset: poses pass untouched
+static std::atomic<bool> g_hide{false};        // the headset is about to place the lighthouse devices
+static std::atomic<double> g_unplaced{0};      // when a controller or tracker first came while not placed (0: none)
+constexpr double kHideFor = 20;                // s from then, at most
 struct StationPose {
   char serial[32];
   char model[40];  // for the dashboard's device lists
@@ -241,7 +244,17 @@ static bool Apply(uint32_t id, vr::DriverPose_t &p) {
   Xf x;
   bool active = ReadXf(x);
   RecordDevicePose(id, p, x, active, callback_pc);
-  if (!active) return false;
+  if (!active) {
+    // not placed yet while the headset's cameras are about to: hidden, rather than shown metres away in SteamVR's own
+    // lighthouse universe and then snapped into place
+    if (d.cls == vr::TrackedDeviceClass_TrackingReference || !g_hide.load(std::memory_order_relaxed)) return false;
+    double now = QpcNow(), since = g_unplaced.load(std::memory_order_relaxed);
+    if (since == 0) g_unplaced.compare_exchange_strong(since, now);
+    else if (now - since > kHideFor) return false;
+    p.poseIsValid = false;
+    p.result = vr::TrackingResult_Running_OutOfRange;
+    return true;
+  }
   vr::HmdQuaternion_t xq{x.q.w, x.q.x, x.q.y, x.q.z};
   double wt[3];
   Rotate(xq, p.vecWorldFromDriverTranslation, wt);
@@ -444,17 +457,20 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         std::string actual = GetStr(c, vr::Prop_ActualTrackingSystemName_String);
         if (!actual.empty()) sys = actual;
         // Virtual Desktop names every headset newer than the Quest Pro "Meta Quest 3", ALVR the one it emulates (a
-        // Quest 2 unless set otherwise): neither name tells, so whichever headset answers is used
-        bool any = any_hmd_ || sys == "oculus_virtualdesktop" || sys == "alvr_server";
+        // Quest 2 unless set otherwise): neither name tells, so whichever headset answers is used (the one last used
+        // with that streamer first). Virtual Desktop's "Meta Quest Pro" is one, though, and a Steam Frame or another
+        // Quest left awake isn't used in its place
+        bool any = any_hmd_ || (sys == "oculus_virtualdesktop" && family != "Quest Pro") || sys == "alvr_server";
         if (family.empty() && !any && StreamerName(sys) == sys) {  // no streamer's driver: a headset on a cable
           SetWired(sys, model);
           g_kind[i] = kOther;
           continue;
         }
         if (!family.empty() || any) {
+          link_->SetFamily(any ? "" : family);  // before g_hmd: the link searches from then on
+          link_->SetStreamer(sys);
           g_hmd = (int)i;
           g_kind[i] = kHmd;
-          link_->SetFamily(any ? "" : family);
           std::lock_guard<std::mutex> g(hmd_m_);
           hmd_model_ = model.empty() ? "headset" : model;
           hmd_system_ = StreamerName(sys);
@@ -799,6 +815,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
       double now = QpcNow();
       if (wired_) {  // only the status goes on, which closes a dashboard already open
         if (!stood_down_) StandDown();
+      g_hide.store(false);
         if (now - last_status_ >= 0.25) { last_status_ = now; Publish(now); }
         Sleep(50);
         continue;
@@ -806,7 +823,10 @@ class Provider : public vr::IServerTrackedDeviceProvider {
       link_->SetWanted(g_hmd.load() >= 0);
       Stations();
       Commands();
-      WriteXf(g_sync->Tick(now));
+      Transform xf = g_sync->Tick(now);
+      WriteXf(xf);
+      g_hide.store(!xf.active && link_->state() == HeadsetLink::kConnected);
+      if (xf.active) g_unplaced.store(0);
       if (now - last_gravity_ >= 1) {
         last_gravity_ = now;
         Gravity::Ref ref;
