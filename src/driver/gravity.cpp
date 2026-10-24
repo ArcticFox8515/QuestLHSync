@@ -571,6 +571,7 @@ void Gravity::Process(double now) {
   }
   std::set<std::string> want;
   for (auto &kv : dev_) {
+    if (!enabled_) break;  // off: dev_ is cleared below each pass, so configs loaded here would be logged again and again
     Dev &d = kv.second;
     bool shared = !d.receiver.empty() && per[d.receiver] > 1;
     if (shared && !d.shared)

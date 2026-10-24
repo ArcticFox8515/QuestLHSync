@@ -2169,18 +2169,23 @@ int Solver::Evidence(double now, const std::vector<std::string> &keys, const std
   std::vector<V3> P, Zq;
   Predict(x_, S, Z, P, Zq);
   std::vector<std::unordered_set<uint64_t>> view(keys.size());
+  // in_image_ takes net_, which OnLine holds while it calls AddFrame (m_): m_ must not be held across it (deadlock)
+  std::vector<CamFrame> fr;
   {
     std::lock_guard<std::mutex> g(m_);
     for (size_t i = frames_.size(); i-- > 0;) {
       const CamFrame &f = frames_[i];
       if (f.t < t0 - 1) break;
       if (f.t < t0 || f.t > now) continue;
-      for (size_t k = 0; k < keys.size(); k++) {
-        V3 U = P[k] - f.o;
-        double d = norm(U);
-        if (!(d > 0.1) || !(dot(U, Zq[k]) >= 0.2 * d) || !in_image_(f.cam, T(f.R) * (U * (1 / d)))) continue;
-        view[k].insert((uint64_t)CellHash()(KeyOf(f.o, U * (1 / d))));
-      }
+      fr.push_back(f);
+    }
+  }
+  for (const CamFrame &f : fr) {
+    for (size_t k = 0; k < keys.size(); k++) {
+      V3 U = P[k] - f.o;
+      double d = norm(U);
+      if (!(d > 0.1) || !(dot(U, Zq[k]) >= 0.2 * d) || !in_image_(f.cam, T(f.R) * (U * (1 / d)))) continue;
+      view[k].insert((uint64_t)CellHash()(KeyOf(f.o, U * (1 / d))));
     }
   }
   std::vector<int> padded(keys.size());
