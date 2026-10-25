@@ -10,6 +10,10 @@
 // --tilt: align the tilt too, levelled (SyncConfig::shared_up off) - the way before shared up.
 // --record file: the replay's own recording (the diagnostics of docs/recording.md): the same sightings and the same
 // decisions' records as a live session's, to diff a change of behaviour against the original recording.
+// A recording that has its start state (D clock, history_*, solver_initial, ...: schema 1) is replayed from it, with the
+// settings it ran with (D config, J streamer), and its solver steps happen at the times the live driver's did (its
+// lock_quality records), so the replay's lock_station and lock_quality follow the recording's own. --cold: without that
+// (old logs; a cold solver); --grid-ticks: Tick every 0.05 s, whatever the live driver stepped at.
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -17,12 +21,13 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "../driver/sync.h"
 
 int main(int argc, char **argv) {
-  std::string log, calib, dir, outp, xfp, record;
-  bool learn = false, learn_grid = false, pings = false, tilt = false;
+  std::string log, calib, dir, outp, xfp, record, perstep;
+  bool learn = false, learn_grid = false, pings = false, tilt = false, cold = false, grid_ticks = false;
   double expo = -1;
   std::map<std::string, int> chans;
   for (int i = 1; i < argc; i++) {
@@ -42,6 +47,9 @@ int main(int argc, char **argv) {
     else if (a == "--learn-grid") learn_grid = true;
     else if (a == "--tilt") tilt = true;  // levelled frame, not shared up
     else if (a == "--pings") pings = true;
+    else if (a == "--per-step" && i + 1 < argc) perstep = argv[++i];  // each solver step: lock, cond, n, the stations' support
+    else if (a == "--cold") cold = true;  // ignore the recording's start state
+    else if (a == "--grid-ticks") grid_ticks = true;  // tick every 0.05 s, not at the recording's steps
     else log = a;
   }
   if (log.empty() || calib.empty()) { fprintf(stderr, "usage: qlhs_replay <log> --calib file --dir statedir [--out f] [--learn] [--expo s] [--tilt] [--record f]\n"); return 2; }
@@ -57,12 +65,58 @@ int main(int argc, char **argv) {
   cfg.learn_grid = learn_grid;
   cfg.shared_up = !tilt;
   cfg.lossless_record = true;
+  // The state the recording started from (its first instant's D and J records: the clock, the sightings kept, the fit
+  // so far, ...) and the settings it ran with. A recording begun mid-session replays cold without them: nothing like the
+  // run it records. --cold: ignore them (old logs have none)
+  std::vector<std::string> start;
+  std::vector<double> steps;  // when the live driver stepped the solver (the recording's lock_quality times)
+  std::string streamer = "replay";
+  if (!cold) {
+    FILE *sf = fopen(log.c_str(), "rb");
+    if (sf) {
+      static char l2[1 << 16];
+      long long ts0 = -1;
+      while (fgets(l2, sizeof l2, sf)) {
+        size_t L = strlen(l2);
+        while (L && (l2[L - 1] == '\n' || l2[L - 1] == '\r')) l2[--L] = 0;
+        char *sp = strchr(l2, ' ');
+        if (!sp || sp[1] == 0 || sp[2] != ' ') continue;
+        long long ts = atoll(l2);
+        if (sp[1] != 'D' && sp[1] != 'J') continue;  // (the first record, "I", is stamped a moment before them)
+        if (ts0 < 0) ts0 = ts;
+        if (!strncmp(sp + 1, "D lock_quality ", 15)) steps.push_back(ts / 1e9);
+        if (ts != ts0) continue;  // the records of the session itself come in among them (another thread)
+        start.push_back(sp + 1);
+      }
+      fclose(sf);
+    }
+    for (const std::string &r : start) {
+      if (r.compare(0, 9, "D config ") == 0) {
+        int a, lt, lg, su;
+        if (sscanf(r.c_str() + 9, "arrival_clock=%d learn_timing=%d learn_grid=%d shared_up=%d", &a, &lt, &lg, &su) == 4) {
+          cfg.arrival_clock = a != 0;
+          cfg.learn_timing = lt != 0 || learn;
+          cfg.learn_grid = lg != 0 || learn_grid;
+          cfg.shared_up = su != 0 && !tilt;
+        }
+      } else if (r.compare(0, 11, "J streamer ") == 0) {
+        size_t a = r.find('"'), b = r.rfind('"');
+        if (a != std::string::npos && b > a) streamer = r.substr(a + 1, b - a - 1);
+      }
+    }
+  }
   Sync sync(cfg, logfn);
   if (expo >= 0) sync.ForceExpo(expo);
-  sync.SetStreamer("replay");
+  sync.SetStreamer(streamer);
   sync.SetChannels(chans);
   std::string err;
   if (!sync.SetCalibration(ss.str(), &err)) { fprintf(stderr, "calibration: %s\n", err.c_str()); return 1; }
+  if (!start.empty()) {
+    int took = sync.RestoreStart(start);
+    printf("started from the recording's own start state: %d records of %zu, streamer %s, arrival_clock %d learn_timing %d\n", took,
+           start.size(), streamer.c_str(), (int)cfg.arrival_clock, (int)cfg.learn_timing);
+    if (expo >= 0) sync.ForceExpo(expo);
+  }
   if (!record.empty()) {
     FILE *capture = fopen(record.c_str(), "w");
     if (!capture) { fprintf(stderr, "can't open %s\n", record.c_str()); return 1; }
@@ -70,12 +124,14 @@ int main(int argc, char **argv) {
   }
   FILE *out = outp.empty() ? nullptr : fopen(outp.c_str(), "w");
   FILE *xf = xfp.empty() ? nullptr : fopen(xfp.c_str(), "w");
+  FILE *ps = perstep.empty() ? nullptr : fopen(perstep.c_str(), "w");
   long ticks = 0;
   FILE *f = fopen(log.c_str(), "rb");
   if (!f) { fprintf(stderr, "can't open %s\n", log.c_str()); return 1; }
   static char line[1 << 16];
   std::map<std::string, std::pair<V3, M3>> raw;
   double next_tick = 0, next_print = 0;
+  size_t si = 0;  // the next of the live driver's steps
   long nl = 0;
   auto wall = std::chrono::steady_clock::now();
   while (fgets(line, sizeof line, f)) {
@@ -88,6 +144,7 @@ int main(int argc, char **argv) {
     const char *rest = sp + 3;
     if (!t0) {
       t0 = pc; next_tick = pc; next_print = pc + 10;
+      while (si < steps.size() && steps[si] < pc) si++;
       sync.Snapshot(pc);  // when recording (--record): the calibration, the saved files and the rest it starts from
     }
     tnow = pc;
@@ -125,18 +182,32 @@ int main(int argc, char **argv) {
       double a, b, h;
       if (sscanf(rest, "%lf %lf %lf", &a, &b, &h) == 3) sync.OnPing(a, b, h);
     }
-    while (pc >= next_tick) {
-      bool step = sync.WillStep(next_tick);
-      Transform x = sync.Tick(next_tick);
+    // 20 Hz, but a recording's steps (the live driver's Tick that stepped the solver) happen at their own times: the
+    // grid's ticks leave them be, so the replay steps on the same sightings the live driver did
+    for (;;) {
+      double te = next_tick;
+      bool at_step = false;
+      if (si < steps.size() && steps[si] <= te && !grid_ticks) { te = steps[si]; at_step = true; }
+      if (pc < te) break;
+      if (!at_step && !grid_ticks && si < steps.size() && sync.WillStep(te)) { next_tick += 0.05; continue; }
+      bool step = sync.WillStep(te);
+      Transform x = sync.Tick(te);
       if (xf && x.active && ticks++ % 5 == 0)
-        fprintf(xf, "%lld %.7f %.7f %.7f %.7f %.5f %.5f %.5f\n", (long long)(next_tick * 1e9), x.q.w, x.q.x, x.q.y, x.q.z,
+        fprintf(xf, "%lld %.7f %.7f %.7f %.7f %.5f %.5f %.5f\n", (long long)(te * 1e9), x.q.w, x.q.x, x.q.y, x.q.z,
                 x.t.x, x.t.y, x.t.z);
       if (step && out) {
-        auto st = sync.GetStatus(next_tick);
+        auto st = sync.GetStatus(te);
         if (st.has_x)
-          fprintf(out, "%lld %.5f %.5f %.5f %.5f\n", (long long)(next_tick * 1e9), st.x[0] * kDeg, st.x[1], st.x[2], st.x[3]);
+          fprintf(out, "%lld %.5f %.5f %.5f %.5f\n", (long long)(te * 1e9), st.x[0] * kDeg, st.x[1], st.x[2], st.x[3]);
       }
-      next_tick += 0.05;
+      if (step && ps) {
+        auto st = sync.GetStatus(te);
+        fprintf(ps, "%lld %d %d %d", (long long)(te * 1e9), (int)st.locked, (int)st.cond, st.n);
+        for (auto &e : st.st) fprintf(ps, " %s:%d", e.serial.c_str(), e.support);
+        fprintf(ps, "\n");
+      }
+      if (at_step) si++;
+      else next_tick += 0.05;
     }
     if (pc >= next_print) {
       next_print += 10;
@@ -157,6 +228,7 @@ int main(int argc, char **argv) {
   printf("%s\n", Sync::Describe({}, sync.spots()).c_str());
   if (out) fclose(out);
   if (xf) fclose(xf);
+  if (ps) fclose(ps);
   sync.SetRecord(nullptr);
   if (g_ray_dump) {
     std::vector<std::string> keys;

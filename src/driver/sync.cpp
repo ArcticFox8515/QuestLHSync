@@ -898,6 +898,63 @@ void Solver::TraceHistory(double now, const TraceFn &trace) const {
                    f.o.y, f.o.z, q.w, q.x, q.y, q.z));
   }
 }
+
+// TraceHistory's records back in (qlhs_replay): the sightings and camera poses kept, and what Step goes on from
+bool Solver::Restore(const std::string &rec) {
+  std::lock_guard<std::mutex> g(m_);
+  const char *s = rec.c_str();
+  if (!strncmp(s, "J solver_rng ", 13)) {
+    JVal v;
+    if (!JParse(rec.substr(13), v) || v.t != JVal::Str) return false;
+    std::istringstream in(v.s);
+    in >> rng_;
+    return !in.fail();
+  }
+  if (strncmp(s, "D ", 2)) return false;
+  s += 2;
+  if (!strncmp(s, "solver_initial ", 15)) {
+    int hx, ha;
+    double x[4], a[4];
+    if (sscanf(s + 15, "has_x=%d has_anchor=%d since=%lf seen=%lf x=%lf,%lf,%lf,%lf anchor=%lf,%lf,%lf,%lf", &hx, &ha, &since_,
+               &seen_, &x[0], &x[1], &x[2], &x[3], &a[0], &a[1], &a[2], &a[3]) != 12)
+      return false;
+    has_x_ = hx != 0;
+    has_anchor_ = ha != 0;
+    for (int i = 0; i < 4; i++) { x_[i] = x[i]; anchor_[i] = a[i]; }
+    return true;
+  }
+  if (!strncmp(s, "solver_timers ", 14)) {
+    int ha, resets;
+    double a[4];
+    if (sscanf(s + 14, "last_acq=%lf last_id=%lf brk=%lf resets=%d has_acq=%d acq=%lf,%lf,%lf,%lf", &last_acq_, &last_id_, &brk_,
+               &resets, &ha, &a[0], &a[1], &a[2], &a[3]) != 9)
+      return false;
+    resets_ = resets;
+    has_acq_x_ = ha != 0;
+    for (int i = 0; i < 4; i++) acq_x_[i] = a[i];
+    return true;
+  }
+  if (!strncmp(s, "history_ray ", 12)) {
+    double t, hg, o[3], d[3];
+    int cam, bright;
+    if (sscanf(s + 12, "t=%lf hg=%lf cam=%d bright=%d O=%lf,%lf,%lf D=%lf,%lf,%lf", &t, &hg, &cam, &bright, &o[0], &o[1], &o[2],
+               &d[0], &d[1], &d[2]) != 10)
+      return false;
+    rt_.push_back(t); rg_.push_back(hg); rc_.push_back(cam); rb_.push_back((char)bright);
+    ro_.push_back({o[0], o[1], o[2]}); rd_.push_back({d[0], d[1], d[2]});
+    return true;
+  }
+  if (!strncmp(s, "history_frame ", 14)) {
+    double t, hg, o[3], q[4];
+    int cam;
+    if (sscanf(s + 14, "t=%lf hg=%lf cam=%d O=%lf,%lf,%lf q=%lf,%lf,%lf,%lf", &t, &hg, &cam, &o[0], &o[1], &o[2], &q[0], &q[1],
+               &q[2], &q[3]) != 10)
+      return false;
+    frames_.push_back({t, hg, cam, V3{o[0], o[1], o[2]}, ToM3(Quat{q[0], q[1], q[2], q[3]})});
+    return true;
+  }
+  return false;
+}
 Solver::Solver(LogFn log, uint64_t seed, std::map<std::string, V3> fix)
     : fix_(std::move(fix)), log_(std::move(log)), rng_(seed) {}
 
@@ -3260,6 +3317,71 @@ void Sync::Snapshot(double now) {
     for (const auto &b : body_) Rec(now, "D history_body t=%.9f dev=%d raw=%.9f,%.9f,%.9f", b.t, b.dev, b.p.x, b.p.y, b.p.z);
   }
   last_s_ = 0;  // the stations go into the recording at the first Tick, not up to 10 s on
+}
+
+// Snapshot's records back in (qlhs_replay, so that a replay starts from the state the recording did): the clock, the
+// timing, the timers, the head poses, the worn devices, the solver's sightings and fit
+int Sync::RestoreStart(const std::vector<std::string> &records) {
+  int n = 0;
+  for (const std::string &r : records) {
+    if (solver_.Restore(r)) { n++; continue; }
+    if (r.compare(0, 2, "D ") != 0) continue;
+    const char *s = r.c_str() + 2;
+    if (!strncmp(s, "clock ", 6)) {
+      int has, dirty;
+      double a, b, x0, rtt;
+      if (sscanf(s + 6, "has=%d dirty=%d slope=%lf offset_s=%lf reference_hs=%lf rtt_s=%lf", &has, &dirty, &a, &b, &x0, &rtt) == 6) {
+        std::lock_guard<std::mutex> g(net_);
+        clock_.Restore(has != 0, dirty != 0, a, b, x0, rtt);
+        n++;
+      }
+    } else if (!strncmp(s, "clock_bin ", 10)) {
+      long long bin;
+      double hs, d, rtt;
+      if (sscanf(s + 10, "bin=%lld hs=%lf offset_s=%lf rtt_s=%lf", &bin, &hs, &d, &rtt) == 4) {
+        std::lock_guard<std::mutex> g(net_);
+        clock_.RestoreBin(bin, hs, d, rtt);
+        n++;
+      }
+    } else if (!strncmp(s, "initial ", 8)) {
+      double e, a[4];
+      int learned, applied, paused;
+      if (sscanf(s + 8, "timing_s=%lf timing_learned=%d applied=%d paused=%d applied_x=%lf,%lf,%lf,%lf", &e, &learned, &applied,
+                 &paused, &a[0], &a[1], &a[2], &a[3]) == 8) {
+        expo_ = e;
+        timing_learned_ = learned != 0;
+        have_applied_ = applied != 0;
+        paused_ = paused != 0;
+        for (int i = 0; i < 4; i++) applied_[i] = a[i];
+        n++;
+      }
+    } else if (!strncmp(s, "sync_timers ", 12)) {
+      int seeded;
+      if (sscanf(s + 12, "seeded=%d last_step=%lf last_timing=%lf last_level=%lf lock_time=%lf", &seeded, &last_step_, &last_timing_,
+                 &last_level_, &lock_time_) == 5) {
+        seeded_ = seeded != 0;
+        n++;
+      }
+    } else if (!strncmp(s, "history_pose ", 13)) {
+      double t, q[4], p[3];
+      if (sscanf(s + 13, "t=%lf q=%lf,%lf,%lf,%lf p=%lf,%lf,%lf", &t, &q[0], &q[1], &q[2], &q[3], &p[0], &p[1], &p[2]) == 8) {
+        poses_.Add(t, Quat{q[0], q[1], q[2], q[3]}, V3{p[0], p[1], p[2]});
+        n++;
+      }
+    } else if (!strncmp(s, "history_body ", 13)) {
+      double t, p[3];
+      int dev;
+      if (sscanf(s + 13, "t=%lf dev=%d raw=%lf,%lf,%lf", &t, &dev, &p[0], &p[1], &p[2]) == 5) {
+        std::lock_guard<std::mutex> g(body_m_);
+        body_.push_back({t, dev, V3{p[0], p[1], p[2]}});
+        body_last_[dev] = std::max(body_last_[dev], t);
+        n++;
+      }
+    }
+  }
+  brk_seen_ = poses_.brk_id();  // the breaks in the poses restored are not news
+  resets_seen_ = solver_.resets();
+  return n;
 }
 
 FILE *g_ray_dump = nullptr;

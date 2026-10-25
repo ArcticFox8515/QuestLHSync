@@ -180,6 +180,10 @@ python src\tools\recording.py SESSION.txt --extract replay
 out\qlhs_replay.exe SESSION.txt --calib replay\calibration.json --dir replay --pings --record replay\run.txt
 ```
 
+The replay starts from the recording's own start state (the clock, the head poses, the sightings and the fit the
+solver held when the recording began) and steps the solver at the times the live driver did, so with the same driver
+build its `lock_station` and `lock_quality` follow the recording's own (`--cold` leaves the start state out).
+
 `src/tools/viewer.html` opens in any browser (no server, nothing to install): load a recording, pick a
 headset-native device and a lighthouse device, and it draws their trajectories in 3D with a time slider and the
 bookmarks. The tracker is drawn twice, in lighthouse coordinates and as the driver returns it, and the base stations

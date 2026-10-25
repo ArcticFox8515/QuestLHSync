@@ -192,6 +192,11 @@ class Clock {
   double rtt() const { return rtt_; }
   void Clear() { env_.clear(); has_ = false; dirty_ = false; rtt_ = 0; }
   void Trace(double now, const TraceFn &trace) const;  // recordings: the fit and its bins
+  // replays: the fit and bins a recording starts from (Trace's fields)
+  void Restore(bool has, bool dirty, double slope, double offset, double ref_hs, double rtt) {
+    has_ = has; dirty_ = dirty; a_ = slope; b_ = offset; x0_ = ref_hs; rtt_ = rtt; env_.clear();
+  }
+  void RestoreBin(long long bin, double hs, double offset, double rtt) { env_[bin] = {hs, offset, rtt}; }
 
  private:
   struct E { double hs, d, rtt; };
@@ -362,6 +367,9 @@ class Solver {
   int resets() const { return resets_; }
   X4 x() const { return x_; }
   void TraceHistory(double now, const TraceFn &trace) const;  // recordings: the state a recording starts from, rays and all
+  // replays: one of TraceHistory's records ("D solver_initial ...", "D history_ray ...", "J solver_rng ...") back into
+  // the solver; false if it isn't one of them
+  bool Restore(const std::string &rec);
   // stations (sorted by serial) as the solver uses them
   void Stations(std::vector<std::string> &keys, std::vector<V3> &S, std::vector<V3> &Z) const;
   bool measured(const std::string &serial) const { return fix_.count(serial) && !stale_.count(serial); }
@@ -572,6 +580,10 @@ class Sync {
   void Rec(double t, const char *fmt, ...);
   void Metadata(double now, const std::string &key, const std::string &value);  // a J record, repeated by Snapshot
   void Snapshot(double now);  // the state a recording starts from: calibration, saved files, clock, poses, rays
+  // replays: the records Snapshot wrote (the D and J ones of the recording's first instant, "D clock ...") put back, so
+  // that a replay starts from the state the live driver did. Call after SetCalibration and SetStreamer; returns how many
+  // records it took
+  int RestoreStart(const std::vector<std::string> &records);
   bool recording() const { return recording_; }
   const PoseHist &poses() const { return poses_; }
 
