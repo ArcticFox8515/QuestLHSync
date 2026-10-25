@@ -2962,7 +2962,10 @@ bool Sync::SetCalibration(const std::string &json, std::string *err, double pc) 
   if (!left_out.empty()) log_("cameras " + left_out + " left out: they look down, the base stations hang above");
   // a Quest's frame period is one of two, the other headsets' are learned from their frames
   grid_quest_ = optics_.headset() == Optics::kQuest && !cfg_.learn_grid;
-  solver_.SetDimDots(optics_.headset() == Optics::kFrame);
+  // Off for every headset: a spot counts by CandidateTracker's confidence (a compact dot that moves), not by brightness,
+  // so a Frame's dim base station dots count already, and dim_dots_ would also let the lamps and steady lights in (a
+  // replay of a Frame recording: it lost the lock for a third of the time; 65% locked against 99% without it)
+  solver_.SetDimDots(false);
   grid_ = FrameGrid(grid_quest_);
   grid_logged_.clear();
   return true;
