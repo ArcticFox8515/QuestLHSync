@@ -679,6 +679,7 @@ class Sync {
   std::string cal_msg_;
   manualcal::Lock cal_lock_;
   bool cal_out_ok_ = false, cal_have_applied_ = false;
+  bool cal_follow_ = false;  // this step saw a pose break or a jump of the Quest's tracking: the pinned places may follow the optical ones
   X4 cal_target_{}, cal_applied_{};  // raw lighthouse -> headset: the yaw, then the shift
   double cal_blend_ = 0, cal_blend_t_ = 0;  // 0: the optical alignment, 1: the pinned stations' (eased over a second)
   void CalCollect(double now);

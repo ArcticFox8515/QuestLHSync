@@ -3821,6 +3821,7 @@ void Sync::CalReset() {
   cal_msg_.clear();
   cal_ref_ = cal_tgt_ = -1;
   cal_out_ok_ = cal_have_applied_ = false;
+  cal_follow_ = false;
   cal_blend_ = 0;
   cal_samples_.clear();
   std::lock_guard<std::mutex> g(cal_m_);
@@ -3979,7 +3980,11 @@ void Sync::CalStep(const std::map<std::string, std::pair<V3, M3>> &raw, const St
   for (const auto &kv : raw) r[kv.first] = kv.second.first;
   std::map<std::string, V3> found = FoundStations(raw, st);
   std::map<std::string, std::string> action;
-  cal_lock_.Update(r, found, log_, [&](const std::string &s, const char *what, V3, double, double) { action[s] = what; });
+  // The pinned places follow the optical ones only on a step that saw the headset's space move (a pose break,
+  // a jump of the Quest's tracking). The optical places of a station wander along the line of sight to it by 0.2 m or
+  // more when the head has hardly moved; that is not the space moving, and a calibration is not to change for it.
+  bool follow = cal_follow_;
+  cal_lock_.Update(r, found, log_, [&](const std::string &s, const char *what, V3, double, double) { action[s] = what; }, follow);
   double yaw = 0;
   V3 b;
   int used = 0;
@@ -4137,6 +4142,7 @@ Transform Sync::Tick(double now) {
       }
     }
     StepStat st = solver_.Step(now);
+    cal_follow_ = broke || st.jump;
     bool reset = solver_.resets() != resets_seen_;
     if (reset) { resets_seen_ = solver_.resets(); lock_time_ = now; }
     // locked: two stations have 10 sightings that fit. It holds while one still has: a station out of view for WIN
@@ -4167,6 +4173,7 @@ Transform Sync::Tick(double now) {
       has_last_st_ = true;
     }
     CalStep(raw, st, now);
+    cal_follow_ = false;
     // not acquired: what became of the cameras' bright spots, after a minute and then every 5
     if (locked_) sum_t_ = -1;
     else {

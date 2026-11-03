@@ -153,5 +153,24 @@ int main() {
     lock.Update(raw, found, log);
     assert(!lock.st["A"].valid && lock.st["B"].valid && lock.st["B"].has_f0);
   }
+  {  // no pose break or jump (follow off): the optical places wander 0.3 m, a station comes back far off: nothing changes
+    Lock lock;
+    lock.Begin(yaw0, b0, raw, {{"A", ideal["A"] + V3{0.25, 0, 0}}, {"B", ideal["B"] + V3{0.25, 0, 0}}});
+    auto before = lock.st;
+    for (int i = 0; i < 5; i++) {
+      found = {{"A", ideal["A"] + V3{0.0, 0.07, -0.15}}, {"B", ideal["B"] + V3{0.25, 0, 0}}, {"C", ideal["C"] + V3{0.3, 0.1, 0}}};
+      lock.Update(raw, found, log, {}, false);
+    }
+    for (auto &kv : before) assert(norm(lock.st[kv.first].ideal - kv.second.ideal) < 1e-12 && lock.st[kv.first].valid);
+    assert(lock.st["C"].valid);
+    double yaw; V3 b; int used;
+    assert(lock.Output(raw, yaw, b, &used) && used == 3 && std::fabs(Wrap(yaw - yaw0)) < 1e-9 && norm(b - b0) < 1e-9);
+    // then the space does move (follow on): the ideals go by what the places moved since the last look
+    found = {{"A", ideal["A"] + V3{0.0, 0.07, -0.15}}, {"B", ideal["B"] + V3{0.25, 0, 0}}, {"C", ideal["C"] + V3{0.3, 0.1, 0}}};
+    lock.Update(raw, found, log, {}, false);
+    for (auto &kv : found) kv.second = kv.second + V3{0.8, 0, 0};
+    lock.Update(raw, found, log, {}, true);
+    assert(norm(lock.st["A"].ideal - (ideal["A"] + V3{0.8, 0, 0})) < 1e-9);
+  }
   printf("manual_cal: ok\n");
 }

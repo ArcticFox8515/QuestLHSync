@@ -217,8 +217,12 @@ class Lock {
 
   // Once a second. raw: SteamVR's stations now; found: the optical places of those with support now.
   // info(serial, text): what was done, for the recording.
+  // follow: the headset's space may have moved (a pose break, a jump in the Quest's tracking). Without it the ideal
+  // places stay as calibrated, whatever the optical places do: they wander by 0.2 m or more along the line of sight to
+  // a station when the head has hardly moved, and that is no reason to touch a calibration.
   void Update(const std::map<std::string, V3> &raw, const std::map<std::string, V3> &found, const Log &log,
-              const std::function<void(const std::string &, const char *, V3, double, double)> &info = {}) {
+              const std::function<void(const std::string &, const char *, V3, double, double)> &info = {},
+              bool follow = true) {
     std::vector<std::string> bad;  // by SteamVR's own distances, all at once
     for (auto &a : st) {
       if (!a.second.valid || !raw.count(a.first)) continue;
@@ -242,7 +246,10 @@ class Lock {
       V3 p = f->second;
       double di = norm(p - s.ideal), d0 = s.has_f0 ? norm(p - s.f0) : 0;
       const char *what = "hold";
-      if (!s.has_f0) {  // found for the first time since the calibration
+      if (!follow) {  // nothing moves the ideal places; f0 follows the optical place, so a later move is measured from here
+        s.f0 = p;
+        s.has_f0 = true;
+      } else if (!s.has_f0) {  // found for the first time since the calibration
         if (di < kHold) { s.f0 = p; s.has_f0 = true; what = "first"; }
         else { s.valid = false; what = "dropped"; log("manual calibration: base station " + kv.first + " was found far from its pinned place: dropped"); }
       } else if (std::min(di, d0) >= kHold) {
