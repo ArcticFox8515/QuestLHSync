@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QuestLHSync · Light map</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; height:100dvh; display:flex; flex-direction:column; background:#12151b; color:#d8dde6; font:14px/1.45 Segoe UI,system-ui,sans-serif }
+header,footer,.row { display:flex; align-items:center; gap:12px; flex-wrap:wrap }
+header,footer { background:#1b2029; padding:12px 16px; border-bottom:1px solid #30394a }
+footer { border-top:1px solid #30394a; border-bottom:none }
+strong { color:#f4f7ff; font-size:16px }
+button,select,input[type=number] { font:inherit; background:#2a3345; border:1px solid #3a4560; border-radius:6px; padding:6px 10px; color:inherit }
+button:hover:enabled,select:hover { background:#36435c; cursor:pointer }
+button:disabled { opacity:.4 }
+#load { background:#2f6fed; border-color:#4682ff; color:white }
+#status { color:#aab8ce; font-size:13px; margin-left:auto; overflow-wrap:anywhere }
+input { accent-color:#508cff; vertical-align:middle }
+input[type=number] { width:70px; padding:3px }
+main { position:relative; flex:1; min-height:0 }
+canvas { display:block; width:100%; height:100%; touch-action:none; cursor:grab }
+canvas:active { cursor:grabbing }
+#empty { position:absolute; inset:0; display:grid; place-content:center; text-align:center; color:#9dabc2; pointer-events:none; padding:20px }
+#empty strong { font-size:20px; margin-bottom:6px }
+#empty[hidden], [hidden] { display:none }
+#stats,#info,#match { position:absolute; top:12px; background:#1b2029df; border:1px solid #30394a; border-radius:8px; padding:10px 13px; pointer-events:none; font:13px/1.6 Consolas,monospace; white-space:pre }
+#match { top:auto; bottom:36px; left:12px; max-width:100%; overflow:hidden }
+.estimate { color:#ffbb55 } .reference { color:#77edbc }
+#stats { left:12px } #info { right:12px }
+#hint { position:absolute; bottom:10px; left:14px; color:#94a2b9; font-size:12px; pointer-events:none }
+#slider { flex:1; min-width:120px }
+#time { font:13px Consolas,monospace; min-width:150px }
+#play { min-width:66px }
+#progress { position:absolute; top:0; width:100%; height:4px; accent-color:#4a86ff }
+@media(max-width:720px) { #hint { display:none } #info { top:auto; bottom:4px } header,footer { gap:6px; padding:8px } }
+</style>
+</head>
+<body>
+<header>
+  <strong>Light map</strong>
+  <button id="load">Load recording…</button><input type="file" hidden id="file" accept=".txt,text/plain">
+  <label><input type="checkbox" id="rays" checked> Sightings</label>
+  <label><input type="checkbox" id="labels"> IDs</label>
+  <label class="estimate"><input type="checkbox" id="stations" checked> □ Stations</label>
+  <label class="reference"><input type="checkbox" id="manual" checked> + Manual</label>
+  <label title="Hide lights below this confidence">Confidence ≥ <input type="range" id="threshold" value="0" min="0" max="100" step="1"><output id="limit">0%</output></label>
+  <label title="Grid height in headset space; initial estimate is 1.6 m below the first pose">Floor <input type="number" id="floor" value="-1.6" step="0.1"> m</label>
+  <button id="fit">Fit view</button>
+  <span id="status">QuestLHSync · local replay</span>
+</header>
+<main>
+  <canvas id="scene"></canvas>
+  <div id="empty"><strong>Drop a qlhs-*.txt recording here</strong>Or load one from %LOCALAPPDATA%\QuestLHSync\recordings</div>
+  <div id="stats" hidden></div><div id="info" hidden></div><div id="match" hidden></div>
+  <div id="hint">Drag to orbit · Shift/right-drag to pan · Wheel to zoom · Double-click to fit · Click a light to inspect · Grid 0.5 m</div>
+  <progress id="progress" max="1" hidden></progress>
+</main>
+<footer>
+  <button id="play" disabled>Play</button>
+  <button id="back" title="Previous camera frame (←)" disabled>◀</button>
+  <button id="next" title="Next camera frame (→)" disabled>▶</button>
+  <select id="speed" aria-label="Playback speed"><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="5">5×</option><option value="10">10×</option></select>
+  <input aria-label="Camera frame" type="range" id="slider" min="0" max="0" value="0" step="1" disabled>
+  <span id="time">0:00.000 / 0:00.000</span>
+</footer>
+<script src="lightmap.js"></script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), canvas=$('scene'), ctx=canvas.getContext('2d');
+const add=(a,b,k=1)=>a.map((x,i)=>x+k*b[i]), sub=(a,b)=>add(a,b,-1);
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const head=m=>[m[3],m[7],m[11]];
+const fmt=p=>p.map(x=>x.toFixed(2)).join(', ');
+let worker, frames=[], tracks=[], index=0, selected=-1, picks=[], playing=false, clock=0, stamp=0;
+let mappings=[], manual=[];
+let yaw=.6, pitch=.48, center=[0,0,0], span=5, scale, right, up, eye;
+function load(file) {
+  if(!file) return;
+  stop(); worker?.terminate();
+  frames=[]; tracks=[]; mappings=[]; manual=[]; selected=-1; index=0;
+  for(const id of ['slider','play','back','next']) $(id).disabled=true;
+  $('slider').value=0; $('time').textContent='–'; $('status').textContent=file.name;
+  $('empty').hidden=false; $('empty').textContent='Reading recording…';
+  $('progress').hidden=false; $('progress').value=0; draw();
+  // Blob worker also works when this page is opened directly via file://.
+  const url=URL.createObjectURL(new Blob(['(',reconstruct.toString(),')()'],{type:'text/javascript'}));
+  worker=new Worker(url); URL.revokeObjectURL(url);
+  worker.onerror=e=>fail(e.message);
+  function fail(message) {
+    worker.terminate(); $('progress').hidden=true; $('empty').textContent=message;
+  }
+  worker.onmessage=({data:d})=>{
+    if(d.error) return fail(d.error);
+    if(d.progress!==undefined) {
+      $('progress').value=d.progress;
+      $('empty').textContent=`Reconstructing ${Math.floor(d.progress*100)}% · ${d.frames.toLocaleString()} frames · ${d.lights} lights`;
+      return;
+    }
+    worker.terminate(); $('progress').hidden=$('empty').hidden=true;
+    frames=d.frames; tracks=d.tracks; mappings=d.mappings; manual=d.manual;
+    $('status').textContent=`${file.name} · ${d.rays.toLocaleString()} rays`;
+    $('slider').max=frames.length-1;
+    for(const id of ['slider','play','back','next']) $(id).disabled=false;
+    $('floor').value=(head(frames.find(f=>f.pose).pose)[1]-1.6).toFixed(2);
+    seek(frames.length-1); fit();
+  };
+  worker.postMessage(file);
+}
+$('load').onclick=()=>$('file').click();
+$('file').onchange=e=>{ load(e.target.files[0]); e.target.value=''; };
+window.ondragover=e=>e.preventDefault();
+window.ondrop=e=>{ e.preventDefault(); load(e.dataTransfer.files[0]); };
+
+function upper(list,key,t) {
+  let a=0,b=list.length;
+  while(a<b) { const m=(a+b)>>1; if(list[m][key]<=t) a=m+1; else b=m; }
+  return a;
+}
+function lights() {
+  const result=[];
+  tracks.forEach((history,id)=>{
+    const s=history[upper(history,'frame',index)-1];
+    if(s?.confidence>0 && s.confidence*100>=+$('threshold').value) result.push({...s,id});
+  });
+  return result;
+}
+function stationState() {
+  const pair=mappings[upper(mappings,'frame',index)-1];
+  const ref=manual[upper(manual,'t',frames[index]?.t)-1];
+  return {pair,estimated:$('stations').checked && pair ? pair.stations : [],
+    calibrated:$('manual').checked && ref ? ref.stations : []};
+}
+function fit() {
+  const points=lights().map(l=>l.p), pose=frames[index]?.pose;
+  const {estimated,calibrated}=stationState();
+  for(const s of [...estimated,...calibrated]) points.push(s.p);
+  if(pose) points.push(head(pose));
+  if(!points.length) return;
+  const low=[...points[0]], high=[...points[0]];
+  for(const p of points) for(let i=0;i<3;i++) { low[i]=Math.min(low[i],p[i]); high[i]=Math.max(high[i],p[i]); }
+  low[1]=Math.min(low[1],+$('floor').value);
+  center=add(low,high).map(x=>x/2);
+  span=Math.max(3,Math.hypot(...sub(high,low))*1.15);
+  draw();
+}
+function project(p) {
+  const v=sub(p,center);
+  return [canvas.clientWidth/2+scale*dot(v,right),canvas.clientHeight/2-scale*dot(v,up),dot(v,eye)];
+}
+function line(a,b,color,width=1) {
+  ctx.strokeStyle=color; ctx.lineWidth=width; ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.stroke();
+}
+function grid() {
+  const y=+$('floor').value, x=Math.round(center[0]), z=Math.round(center[2]);
+  const n=Math.ceil(span*1.5);
+  for(let i=-2*n;i<=2*n;i++) {
+    const color=i%2?'#202834':'#2b3647';
+    line(project([x+i/2,y,z-n]),project([x+i/2,y,z+n]),color);
+    line(project([x-n,y,z+i/2]),project([x+n,y,z+i/2]),color);
+  }
+}
+function headset(m) {
+  const p=head(m), front=[-m[2],-m[6],-m[10]];
+  line(project(p),project(add(p,front,.42)),'#71e0ff',2);
+  const faces=[];
+  // Local -Z is forward. A dark strap and a cyan visor distinguish front and back.
+  function box(offset,size,colors) {
+    const vertices=Array.from({length:8},(_,i)=>{
+      const v=size.map((s,j)=>offset[j]+(i&(1<<j)?1:-1)*s/2);
+      const k=Math.max(1.3,30/(scale*.2));
+      return project(p.map((x,j)=>x+k*(m[j*4]*v[0]+m[j*4+1]*v[1]+m[j*4+2]*v[2])));
+    });
+    [[0,1,3,2],[4,5,7,6],[0,1,5,4],[2,3,7,6],[0,2,6,4],[1,3,7,5]].forEach((ids,i)=>{
+      const pts=ids.map(j=>vertices[j]);
+      faces.push({pts,color:colors[i],z:pts.reduce((s,v)=>s+v[2],0)});
+    });
+  }
+  box([0,0,.04],[.155,.042,.14],['#415471','#415471','#233149','#536784','#354764','#354764']);
+  box([0,0,-.055],[.21,.107,.088],['#72e5ff','#235374','#197190','#46badc','#2685a6','#2685a6']);
+  for(const f of faces.sort((a,b)=>a.z-b.z)) {
+    ctx.fillStyle=f.color; ctx.strokeStyle='#152334';ctx.lineWidth=1;ctx.beginPath();
+    for(const v of f.pts) ctx.lineTo(v[0],v[1]);
+    ctx.closePath();ctx.fill();ctx.stroke();
+  }
+}
+function hemisphere(l,q,seen) {
+  const [x,y]=q,r=Math.max(6,scale*l.radius), n=l.normal;
+  const z=dot(n,eye), angle=Math.atan2(-dot(n,up),dot(n,right));
+  const tint=k=>`rgb(${[18,21,27].map(c=>c+(255-c)*l.confidence*k).join(',')})`;
+  ctx.save();ctx.translate(x,y);ctx.rotate(angle);
+  // Orthographic hemisphere: half a circle plus (or minus) the projected rim ellipse.
+  ctx.beginPath();ctx.ellipse(0,0,r*Math.abs(z),r,0,0,2*Math.PI);ctx.fillStyle=tint(.38);ctx.fill();
+  ctx.beginPath();ctx.arc(0,0,r,-Math.PI/2,Math.PI/2);
+  ctx.ellipse(0,0,r*Math.abs(z),r,0,Math.PI/2,3*Math.PI/2,z<0);
+  const shade=ctx.createRadialGradient(.28*r,-.2*r,0,0,0,r);
+  shade.addColorStop(0,tint(1));shade.addColorStop(1,tint(.68));ctx.fillStyle=shade;ctx.fill();
+  if(seen || selected===l.id) {
+    ctx.beginPath();ctx.arc(0,0,r+3,0,2*Math.PI);ctx.lineWidth=1.5;
+    ctx.strokeStyle=selected===l.id?'#ffbf62':'#58ccee';ctx.stroke();
+  }
+  ctx.restore(); picks.push({id:l.id,x,y,r});
+  if($('labels').checked || selected===l.id) {
+    ctx.fillStyle='#dae4f4';ctx.font='12px Consolas,monospace';ctx.fillText('#'+(l.id+1),x+r+5,y+4);
+  }
+}
+function drawStations() {
+  const {pair,estimated,calibrated}=stationState();
+  const rows=[], cm=d=>(100*d).toFixed(1)+' cm';
+  const short=s=>s.serial.slice(-4);
+  if($('stations').checked) {
+    if(estimated.length) {
+      rows.push(`${pair.ids.length}/${estimated.length} matched · score ${pair.score.toFixed(3)} · weighted RMS ${cm(pair.residual)} · ${time(frames[pair.fitFrame??pair.frame].t)}`);
+      if(pair.fitFrame!==undefined) rows.push('Light ID updated · retaining previous fit');
+      rows.push('Station        Source        Angle   Across    Depth'+(calibrated.length?'   Δ manual':'')+'  (cm)');
+      const ends=pair.ids.slice(0,2).map(id=>estimated.find(s=>s.light===id));
+      ctx.setLineDash([5,5]);
+      line(project(ends[0].p),project(ends[1].p),'#ffbb5566');
+      ctx.setLineDash([]);
+    } else rows.push('Waiting for a station pair');
+  }
+  ctx.font='bold 12px Consolas, monospace';
+  for(const s of estimated) {
+    const q=project(s.p), [x,y]=q, r=Math.max(9,.035*scale);
+    const ref=calibrated.find(m=>m.serial===s.serial);
+    if(ref) line(q,project(ref.p),'#77edbcaa',1.5);
+    if(s.axis) {
+      const tip=project(add(s.p,s.axis,Math.max(.22,34/scale)));
+      const angle=Math.atan2(tip[1]-y,tip[0]-x);
+      if(Math.hypot(tip[0]-x,tip[1]-y)>r+4) {
+        line(q,tip,'#ffbb55',2);
+        for(const a of [angle-.5,angle+.5]) line(tip,[tip[0]-7*Math.cos(a),tip[1]-7*Math.sin(a)],'#ffbb55',2);
+      }
+    }
+    ctx.strokeStyle=ctx.fillStyle='#ffbb55'; ctx.lineWidth=2;
+    if(s.light===null) ctx.setLineDash([4,3]);
+    ctx.strokeRect(x-r,y-r,2*r,2*r); ctx.setLineDash([]);
+    ctx.fillText(short(s),x+r+4,y-9);
+    const source=s.light===null?'projected':`light #${s.light+1}`;
+    const value=x=>x===undefined?'–'.padStart(7):(100*x).toFixed(1).padStart(7);
+    const delta=ref?Math.hypot(...sub(s.p,ref.p)):undefined;
+    const angle=s.angle==null?'–':Math.round(s.angle)+'°';
+    rows.push(`${s.serial}   ${source.padEnd(10)} ${angle.padStart(6)}  ${value(s.lateral)}  ${value(s.depth)}${calibrated.length?'    '+value(delta):''}`);
+  }
+  for(const m of calibrated) {
+    const [x,y]=project(m.p);
+    line([x-7,y],[x+7,y],'#77edbc',2); line([x,y-7],[x,y+7],'#77edbc',2);
+    ctx.fillStyle='#77edbc'; ctx.fillText(short(m),x+12,y+16);
+  }
+  if($('manual').checked && !calibrated.length) rows.push('No manual reference at this frame');
+  $('match').hidden=!rows.length; $('match').textContent=rows.join('\n');
+}
+function draw() {
+  const w=canvas.clientWidth,h=canvas.clientHeight,dpr=devicePixelRatio;
+  if(canvas.width!==Math.round(w*dpr)||canvas.height!==Math.round(h*dpr)) {
+    canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr);
+  }
+  ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);picks=[];
+  $('info').hidden=$('match').hidden=true; $('stats').hidden=!frames.length;
+  if(!frames.length) return;
+  scale=Math.min(w,h)/span;
+  const c=Math.cos(yaw),s=Math.sin(yaw),a=Math.cos(pitch),b=Math.sin(pitch);
+  right=[c,0,-s];up=[-b*s,a,-b*c];eye=[a*s,b,a*c];
+  grid();
+  const f=frames[index], scene=lights(), visible=new Set(), cameras=new Set();
+  for(let j=index;j>=0 && f.t-frames[j].t<.08;j--) {
+    const other=frames[j];
+    if(cameras.has(other.cam)) continue;
+    cameras.add(other.cam); other.hits.forEach(id=>visible.add(id));
+  }
+  const objects=scene.map(l=>({l,q:project(l.p)}));
+  if(f.pose) {
+    const p=head(f.pose), q=project(p);
+    line(q,project([p[0],+$('floor').value,p[2]]),'#426681');
+    if($('rays').checked) for(const o of objects) if(visible.has(o.l.id)) line(q,o.q,'#55c7edbb',1.5);
+    objects.push({q});
+  }
+  for(const {l,q} of objects.sort((a,b)=>a.q[2]-b.q[2])) {
+    if(l) hemisphere(l,q,$('rays').checked && visible.has(l.id)); else headset(f.pose);
+  }
+  const count=scene.filter(l=>visible.has(l.id)).length;
+  drawStations();
+  $('stats').textContent=`${scene.length} lights · ${count} seen\nCamera ${f.cam} · frame ${f.seq} · ${f.blobs} rays\nHead ${f.pose?fmt(head(f.pose))+' m':'pose unavailable'}`;
+  const l=scene.find(l=>l.id===selected);
+  if(l) {
+    $('info').hidden=false;
+    $('info').textContent=`Light #${l.id+1} · ${Math.round(l.confidence*100)}% confidence\nPosition  ${fmt(l.p)} m\nNormal    ${fmt(l.normal)}\nRadius    ≈ ${(100*l.radius).toFixed(1)} cm\nFit       ${l.count} rays · ${l.rms.toFixed(2)}° RMS`;
+  }
+}
+function time(t) {
+  const ms=Math.round(t*1000);
+  return Math.floor(ms/60000)+':'+((ms%60000)/1000).toFixed(3).padStart(6,'0');
+}
+function seek(i) {
+  if(!frames.length) return;
+  index=Math.max(0,Math.min(i,frames.length-1)); $('slider').value=index;
+  $('time').textContent=`${time(frames[index].t)} / ${time(frames.at(-1).t)}`;
+  draw();
+}
+function stop() { playing=false; $('play').textContent='Play'; }
+function tick(now) {
+  if(!playing) return;
+  clock+=(now-stamp)*$('speed').value/1000; stamp=now;
+  const i=upper(frames,'t',clock)-1;
+  if(i!==index) seek(i);
+  if(index===frames.length-1) stop(); else requestAnimationFrame(tick);
+}
+$('play').onclick=()=>{
+  if(playing) return stop();
+  if(index===frames.length-1) seek(0);
+  playing=true; $('play').textContent='Pause';clock=frames[index].t;stamp=performance.now();requestAnimationFrame(tick);
+};
+$('slider').oninput=()=>{ stop();seek(+$('slider').value); };
+$('back').onclick=()=>{ stop();seek(index-1); };
+$('next').onclick=()=>{ stop();seek(index+1); };
+window.onkeydown=e=>{
+  if(e.target.tagName==='INPUT' || e.target.tagName==='SELECT') return;
+  if(e.key==='ArrowLeft' || e.key==='ArrowRight') { e.preventDefault(); $(e.key==='ArrowLeft'?'back':'next').click(); }
+};
+$('fit').onclick=canvas.ondblclick=fit;
+for(const id of ['rays','labels','floor','threshold','stations','manual']) $(id).oninput=()=>{ $('limit').textContent=$('threshold').value+'%';draw(); };
+let drag;
+canvas.oncontextmenu=e=>e.preventDefault();
+canvas.onpointerdown=e=>{
+  if(!frames.length) return;
+  canvas.setPointerCapture(e.pointerId);drag={x:e.clientX,y:e.clientY,pan:e.button===2||e.shiftKey,moved:0};
+};
+canvas.onpointermove=e=>{
+  if(!drag) return;
+  const dx=e.clientX-drag.x,dy=e.clientY-drag.y;
+  drag.x=e.clientX;drag.y=e.clientY;drag.moved+=Math.hypot(dx,dy);
+  if(drag.pan) center=add(add(center,right,-dx/scale),up,dy/scale);
+  else { yaw-=dx*.008;pitch=Math.max(-1.56,Math.min(1.56,pitch+dy*.008)); }
+  draw();
+};
+canvas.onpointercancel=()=>drag=null;
+canvas.onpointerup=e=>{
+  if(drag && !drag.pan && drag.moved<4) {
+    selected=picks.reverse().find(p=>Math.hypot(p.x-e.offsetX,p.y-e.offsetY)<p.r+5)?.id??-1;
+    draw();
+  }
+  drag=null;
+};
+canvas.onwheel=e=>{ e.preventDefault();span=Math.max(.3,Math.min(40,span*Math.exp(.001*e.deltaY)));draw(); };
+new ResizeObserver(draw).observe(canvas);
+</script>
+</body>
+</html>

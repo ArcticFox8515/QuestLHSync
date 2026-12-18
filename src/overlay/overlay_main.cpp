@@ -21,6 +21,7 @@
 #include <openvr.h>
 
 #include "../common/qlhs_status.h"
+#include "../driver/mathx.h"
 
 static const int W = 1280, H = 800, SS = 2;  // page size, supersampling
 
@@ -143,7 +144,98 @@ enum { MARK_LIGHTS_OFF = 100, MARK_LIGHTS_ON, MARK_STATION_OFF, MARK_STATION_ON,
 // manual calibration: the second row of buttons while it is open; the picks are counted in the lists of devices
 static bool g_cal_ui = false;
 static int g_cal_ref = 0, g_cal_tgt = 0;
-enum { CAL_TOGGLE = 110, CAL_PICK_REF, CAL_PICK_TGT, CAL_GO };
+enum { CAL_TOGGLE = 110, CAL_PICK_REF, CAL_PICK_TGT, CAL_GO, MAP_TOGGLE };
+static bool g_map = false, orbiting = false;
+static double azimuth = .5, elevation = .62, zoom = 1, dragX, dragY;
+
+static void Orbit(double x, double y, bool start = false) {
+  if (start)
+    orbiting = g_map && x >= 48 && x < W - 48 && y >= 196 && y < 640;
+  else if (orbiting) {
+    azimuth += (x - dragX) * .009;
+    elevation = std::clamp(elevation + (y - dragY) * .009, -1.55, 1.55);
+  }
+  dragX = x;
+  dragY = y;
+}
+
+static void DrawMap(Canvas &cv, Painter &p, const QlhsScene &s) {
+  p.Rect(48, 196, W - 96, 444, col::card, 14);
+  int saved = SaveDC(cv.dc);
+  IntersectClipRect(cv.dc, 50 * SS, 198 * SS, (W - 50) * SS, 638 * SS);
+  auto v = [](QlhsPoint q) { return V3{q.x, q.y, q.z}; };
+  V3 h = v(s.head), right = Ry(azimuth).col(0);
+  V3 up = Ry(azimuth) * V3{0, std::cos(elevation), -std::sin(elevation)};
+  int lights = std::clamp(s.lights, 0, 128), stations = std::clamp(s.stations, 0, 16);
+  V3 lo = h, hi = h;
+  auto include = [&](V3 q) {
+    for (int i = 0; i < 3; ++i) {
+      lo[i] = std::min(lo[i], q[i]);
+      hi[i] = std::max(hi[i], q[i]);
+    }
+  };
+  for (int i = 0; i < lights; ++i) include(v(s.light[i].p));
+  for (int i = 0; i < stations; ++i) include(v(s.station[i].p));
+  V3 center = (lo + hi) * .5;
+  double scale = zoom * 390 / std::max(3., norm(hi - lo));
+  auto project = [&](V3 q) {
+    return POINT{LONG(std::round(W * .5 + scale * dot(q - center, right))),
+                 LONG(std::round(418 - scale * dot(q - center, up)))};
+  };
+  auto line = [&](V3 a, V3 b, uint32_t color, int width = 1) {
+    auto x = project(a), y = project(b);
+    HPEN pen = CreatePen(PS_SOLID, SS * width, C(color));
+    HGDIOBJ old = SelectObject(cv.dc, pen);
+    MoveToEx(cv.dc, x.x * SS, x.y * SS, nullptr);
+    LineTo(cv.dc, y.x * SS, y.y * SS);
+    SelectObject(cv.dc, old);
+    DeleteObject(pen);
+  };
+  V3 floor{std::round(center.x), lo.y - .45, std::round(center.z)};
+  for (int i = -10; i <= 10; ++i) {
+    line(floor + V3{double(i), 0, -10}, floor + V3{double(i), 0, 10}, col::line);
+    line(floor + V3{-10, 0, double(i)}, floor + V3{10, 0, double(i)}, col::line);
+  }
+  for (int i = 0; i < std::min(s.rays, 64); ++i) line(v(s.ray[i].origin), v(s.ray[i].end), 0x397ba0);
+  for (int i = 0; i < lights; ++i) {
+    const auto &l = s.light[i];
+    V3 q = v(l.p), n = v(l.normal);
+    auto pt = project(q);
+    auto color = l.confidence > .4 ? 0x6de1ff : 0x518da8;
+    double radius = std::clamp(l.radius * scale, 5., 24.) / scale;
+    V3 u = cross(n, std::abs(n.y) < .9 ? V3{0, 1, 0} : V3{1, 0, 0});
+    u = u * (1 / std::max(1e-9, norm(u)));
+    V3 w = cross(n, u);
+    auto arc = [&](V3 a, V3 b, int count) {
+      V3 last = q + a * radius;
+      for (int k = 1; k <= count; ++k) {
+        double angle = k * kPi / 12;
+        V3 next = q + (a * std::cos(angle) + b * std::sin(angle)) * radius;
+        line(last, next, color);
+        last = next;
+      }
+    };
+    arc(u, w, 24);
+    arc(u, n, 12);
+    arc(w, n, 12);
+    p.Dot(pt.x, pt.y, 2, color);
+  }
+  for (int i = 0; i < stations; ++i) {
+    auto &st = s.station[i];
+    V3 q = v(st.p);
+    auto pt = project(q);
+    auto color = st.matched ? 0xffb84d : 0xa27e57;
+    p.Outline(pt.x - 11, pt.y - 11, 22, 22, color, 3, 2);
+    line(q, q + v(st.forward) * (35 / scale), color, 2);
+  }
+  if (s.head_valid) {
+    V3 side = v(s.right) * (16 / scale), front = v(s.forward) * (21 / scale);
+    line(h - side, h + side, col::green, 7);
+    line(h - side, h + front, col::green, 2);
+    line(h + side, h + front, col::green, 2);
+  }
+  RestoreDC(cv.dc, saved);
+}
 static std::vector<const QlhsDevice *> DevicesOf(const QlhsStatus &s, int kind) {
   std::vector<const QlhsDevice *> v;
   for (int i = 0; i < s.ndev && i < 12; i++)
@@ -179,7 +271,7 @@ static void StateText(const QlhsStatus &s, bool stale, std::wstring &title, std:
     case QLHS_ACQUIRING:
       title = L"Finding the base stations";
       sub = s.head_still == 2 ? L"SteamVR isn't getting your head's motion. Is SteamVR's view in the headset, not a desktop view?"
-            : s.head_still   ? L"The headset isn't moving, so its camera frames wait. Put it on and look around the room."
+            : s.head_still   ? L"Move around so the cameras see the lights from different positions."
                              : L"Look around the room so the cameras catch both base stations' flashes.";
       color = col::amber;
       break;
@@ -226,73 +318,77 @@ static void Draw(Canvas &cv, Page &pg, const QlhsStatus &s, bool stale) {
 
   // cards
   int top = 196, ch = 300, gap = 20, cw = (W - 96 - 2 * gap) / 3;
-  int x1 = 48, x2 = x1 + cw + gap, x3 = x2 + cw + gap;
-  for (int x : {x1, x2, x3}) p.Rect(x, top, cw, ch, col::card, 14);
-
-  auto row = [&](int x, int y, const wchar_t *k, const std::wstring &v, uint32_t vc = col::text) {
-    p.Text(x + 22, y, k, small, col::dim);
-    p.Text(x + cw - 22, y, v, small, vc, 2, cw - 150);
-  };
-
-  // headset card
-  p.Text(x1 + 22, top + 18, L"HEADSET", label, col::faint);
-  p.Text(x1 + 22, top + 44, s.headset[0] ? Wide(s.headset) : L"—", big, col::text, 0, cw - 44);
-  row(x1, top + 100, L"Address", s.headset_addr[0] ? Wide(s.headset_addr) : L"—");
-  row(x1, top + 134, L"Cameras", s.cam_fps > 0.5 ? F(L"%.0f frames/s", s.cam_fps) : L"—",
-      s.cam_fps > 0.5 || s.state < QLHS_NO_CAMERAS ? col::text : col::red);
-  row(x1, top + 168, L"Round trip", s.rtt_ms > 0 ? F(L"%.1f ms", s.rtt_ms) : L"—");
-  row(x1, top + 202, L"Streamer", s.hmd_system[0] ? Wide(s.hmd_system) : L"—");
-  row(x1, top + 236, L"Pose timing",
-      s.headset_addr[0] ? F(L"%.1f ms %s", s.expo_ms, s.expo_learned ? L"(learned)" : L"(learning)") : L"—",
-      s.expo_learned || !s.headset_addr[0] ? col::text : col::amber);
-  row(x1, top + 270, L"Bright spots", s.cam_fps > 0.5 ? F(L"%.0f/s, %.0f/s used", s.spot_rate, s.sight_rate) : L"—",
-      s.state == QLHS_ACQUIRING && s.sight_rate < 0.5 ? col::amber : col::text);
-
-  // base stations card
-  bool has = s.locked || s.nfit > 0 || s.yaw_deg != 0;  // an alignment: sightings belong to a station
-  p.Text(x2 + 22, top + 18, L"BASE STATIONS", label, col::faint);
-  if (s.nst == 0) {
-    p.Text(x2 + 22, top + 52, L"None in SteamVR yet", body, col::dim);
-    p.Text(x2 + 22, top + 84, L"They show up while a tracker or", small, col::faint);
-    p.Text(x2 + 22, top + 108, L"controller is switched on.", small, col::faint);
-  }
-  for (int i = 0; i < std::min(s.nst, 4); i++) {
-    const QlhsStation &st = s.st[i];
-    int y = top + 50 + i * 60;
-    bool fresh = st.last_seen >= 0 && st.last_seen < 15;
-    p.Dot(x2 + 30, y + 15, 6, fresh ? col::green : st.last_seen >= 0 ? col::amber : col::faint);
-    p.Text(x2 + 46, y, Wide(st.serial), body, col::text, 0, cw - 150);
-    std::wstring role = st.anchor ? L"anchor" : st.measured ? L"measured" : L"";
-    if (!role.empty()) p.Text(x2 + cw - 22, y + 3, role, small, col::blue, 2);
-    std::wstring info = L"seen " + Ago(st.last_seen);
-    if (has) info += F(L"  ·  %d sightings", st.support);
-    if (st.dist > 0) info += F(L"  ·  %.1f m", st.dist);
-    p.Text(x2 + 46, y + 28, info, small, col::dim, 0, cw - 68);
-  }
-
-  // alignment card
-  p.Text(x3 + 22, top + 18, L"ALIGNMENT", label, col::faint);
-  p.Text(x3 + 22, top + 44, has ? F(L"%.2f°", s.med_deg >= 0 ? s.med_deg : 0.0) : L"—", big,
-         s.med_deg >= 0 && s.med_deg < 0.3 ? col::green : col::text);
-  if (has) p.Text(x3 + 22 + 110, top + 56, L"median sighting error", small, col::dim);
-  row(x3, top + 100, L"Yaw", has ? F(L"%+.2f°", s.yaw_deg) : L"—");
-  row(x3, top + 134, L"Offset", has ? F(L"%.2f, %.2f, %.2f m", s.t[0], s.t[1], s.t[2]) : L"—");
-  row(x3, top + 168, L"Sightings used", has ? F(L"%d", s.nfit) : L"—");
-  row(x3, top + 202, L"Since acquired", s.locked_for >= 0 ? Dur(s.locked_for) : L"—");
-  row(x3, top + 236, L"Settling", s.lag_cm > 0.05 ? F(L"%.1f cm to go", s.lag_cm) : has ? L"done" : L"—");
-
-  // log
   int ly = top + ch + 20, lh = 124;
-  p.Rect(48, ly, W - 96, lh, col::card, 14);
-  p.Text(70, ly + 16, L"LOG", label, col::faint);
-  uint32_t n = s.nlog;
-  int shown = 0;
-  for (uint32_t i = 0; i < 4 && i < n; i++) {
-    uint32_t k = n - 1 - i;
-    p.Text(70, ly + 44 + 20 * i, Wide(s.log[k % 8]), mono, i == 0 ? col::text : col::dim, 0, W - 150);
-    shown++;
+  if (g_map)
+    DrawMap(cv, p, s.scene);
+  else {
+    int x1 = 48, x2 = x1 + cw + gap, x3 = x2 + cw + gap;
+    for (int x : {x1, x2, x3}) p.Rect(x, top, cw, ch, col::card, 14);
+
+    auto row = [&](int x, int y, const wchar_t *k, const std::wstring &v, uint32_t vc = col::text) {
+      p.Text(x + 22, y, k, small, col::dim);
+      p.Text(x + cw - 22, y, v, small, vc, 2, cw - 150);
+    };
+
+    // headset card
+    p.Text(x1 + 22, top + 18, L"HEADSET", label, col::faint);
+    p.Text(x1 + 22, top + 44, s.headset[0] ? Wide(s.headset) : L"—", big, col::text, 0, cw - 44);
+    row(x1, top + 100, L"Address", s.headset_addr[0] ? Wide(s.headset_addr) : L"—");
+    row(x1, top + 134, L"Cameras", s.cam_fps > 0.5 ? F(L"%.0f frames/s", s.cam_fps) : L"—",
+        s.cam_fps > 0.5 || s.state < QLHS_NO_CAMERAS ? col::text : col::red);
+    row(x1, top + 168, L"Round trip", s.rtt_ms > 0 ? F(L"%.1f ms", s.rtt_ms) : L"—");
+    row(x1, top + 202, L"Streamer", s.hmd_system[0] ? Wide(s.hmd_system) : L"—");
+    row(x1, top + 236, L"Pose timing",
+        s.headset_addr[0] ? F(L"%.1f ms %s", s.expo_ms, s.expo_learned ? L"(learned)" : L"(learning)") : L"—",
+        s.expo_learned || !s.headset_addr[0] ? col::text : col::amber);
+    row(x1, top + 270, L"Bright spots", s.cam_fps > 0.5 ? F(L"%.0f/s, %.0f/s used", s.spot_rate, s.sight_rate) : L"—",
+        s.state == QLHS_ACQUIRING && s.sight_rate < 0.5 ? col::amber : col::text);
+
+    // base stations card
+    bool has = s.cal_active || s.locked || s.nfit > 0 || s.yaw_deg != 0;
+    p.Text(x2 + 22, top + 18, L"BASE STATIONS", label, col::faint);
+    if (s.nst == 0) {
+      p.Text(x2 + 22, top + 52, L"None in SteamVR yet", body, col::dim);
+      p.Text(x2 + 22, top + 84, L"They show up while a tracker or", small, col::faint);
+      p.Text(x2 + 22, top + 108, L"controller is switched on.", small, col::faint);
+    }
+    for (int i = 0; i < std::min(s.nst, 4); i++) {
+      const QlhsStation &st = s.st[i];
+      int y = top + 50 + i * 60;
+      bool fresh = st.last_seen >= 0 && st.last_seen < 15;
+      p.Dot(x2 + 30, y + 15, 6, fresh ? col::green : st.last_seen >= 0 ? col::amber : col::faint);
+      p.Text(x2 + 46, y, Wide(st.serial), body, col::text, 0, cw - 150);
+      std::wstring role = st.measured ? L"matched" : s.locked ? L"projected" : L"";
+      if (!role.empty()) p.Text(x2 + cw - 22, y + 3, role, small, col::blue, 2);
+      std::wstring info = L"seen " + Ago(st.last_seen);
+      if (has) info += F(L"  ·  %d sightings", st.support);
+      if (st.dist > 0) info += F(L"  ·  %.1f m", st.dist);
+      p.Text(x2 + 46, y + 28, info, small, col::dim, 0, cw - 68);
+    }
+
+    // alignment card
+    p.Text(x3 + 22, top + 18, L"ALIGNMENT", label, col::faint);
+    p.Text(x3 + 22, top + 44, has ? F(L"%.2f°", s.med_deg >= 0 ? s.med_deg : 0.0) : L"—", big,
+           s.med_deg >= 0 && s.med_deg < 0.3 ? col::green : col::text);
+    if (has) p.Text(x3 + 22 + 110, top + 56, L"median sighting error", small, col::dim);
+    row(x3, top + 100, L"Yaw", has ? F(L"%+.2f°", s.yaw_deg) : L"—");
+    row(x3, top + 134, L"Offset", has ? F(L"%.2f, %.2f, %.2f m", s.t[0], s.t[1], s.t[2]) : L"—");
+    row(x3, top + 168, L"Sightings used", has ? F(L"%d", s.nfit) : L"—");
+    row(x3, top + 202, L"Since acquired", s.locked_for >= 0 ? Dur(s.locked_for) : L"—");
+    row(x3, top + 236, L"Settling", s.lag_cm > 0.05 ? F(L"%.1f cm to go", s.lag_cm) : has ? L"done" : L"—");
+
+    // log
+    p.Rect(48, ly, W - 96, lh, col::card, 14);
+    p.Text(70, ly + 16, L"LOG", label, col::faint);
+    uint32_t n = s.nlog;
+    int shown = 0;
+    for (uint32_t i = 0; i < 4 && i < n; i++) {
+      uint32_t k = n - 1 - i;
+      p.Text(70, ly + 44 + 20 * i, Wide(s.log[k % 8]), mono, i == 0 ? col::text : col::dim, 0, W - 150);
+      shown++;
+    }
+    if (!shown) p.Text(70, ly + 44, L"—", mono, col::dim);
   }
-  if (!shown) p.Text(70, ly + 44, L"—", mono, col::dim);
 
   // buttons
   pg.buttons.clear();
@@ -303,6 +399,7 @@ static void Draw(Canvas &cv, Page &pg, const QlhsStatus &s, bool stale) {
                         s.recording ? L"Stop recording" : L"Record session", false});
   pg.buttons.push_back({458, by, 210, bh, QLHS_CMD_RECALIBRATE, L"Force recalibrate", false});
   pg.buttons.push_back({678, by, 210, bh, CAL_TOGGLE, L"Calibrate manually", g_cal_ui});
+  pg.buttons.push_back({898, by, 160, bh, MAP_TOGGLE, L"3D light map", g_map});
   if (s.cal_state == QLHS_CAL_COLLECTING) g_cal_ui = true;
   int y2 = H - 114;
   std::wstring calnote;  // under the log: how the manual calibration went, and what it holds now
@@ -361,7 +458,6 @@ static void Draw(Canvas &cv, Page &pg, const QlhsStatus &s, bool stale) {
     p.Text(b.x + b.w / 2 + (b.cmd == QLHS_CMD_RECORD_OFF ? 10 : 0), b.y + (b.h == 36 ? 7 : 11), b.label,
            b.h == 36 ? small : h2, col::text, 1, b.w - 16);
   }
-  p.Text(W - 48, by + 14, L"steamvr.vrsettings \u2192 driver_questlhsync", small, col::faint, 2);
 }
 
 // 2x2 box filter + BGRX -> RGBA (alpha 255)
@@ -515,6 +611,23 @@ static QlhsStatus Sample(const char *kind) {
   if (!strcmp(kind, "searching")) { s.state = QLHS_SEARCHING; s.headset_addr[0] = 0; s.cam_fps = 0; s.rtt_ms = 0; s.locked = 0; s.nfit = 0; s.med_deg = -1; s.yaw_deg = 0; s.locked_for = -1; }
   if (!strcmp(kind, "nohmd")) { s.state = QLHS_NO_HMD; strcpy(s.hmd, "PlayStation VR2"); }
   if (!strcmp(kind, "paused")) s.paused = 1;
+  if (!strcmp(kind, "map")) {
+    g_map = true;
+    auto &m = s.scene;
+    m.head_valid = 1;
+    m.forward = {0, 0, -1};
+    m.right = {1, 0, 0};
+    m.lights = 4;
+    m.rays = m.stations = 2;
+    m.light[0] = {{-2, .6, -1}, {.8, -.2, .5}, .06, .85};
+    m.light[1] = {{1.8, .7, -1.6}, {-.7, -.2, .7}, .05, .75};
+    m.light[2] = {{1.2, .3, 1}, {-.8, 0, -.6}, .12, .55};
+    m.light[3] = {{-.5, 1, 1.5}, {0, -.6, -.8}, .09, .35};
+    for (int i = 0; i < 2; ++i) {
+      m.ray[i] = {m.head, m.light[i].p};
+      m.station[i] = {m.light[i].p, m.light[i].normal, 1};
+    }
+  }
   return s;
 }
 
@@ -540,6 +653,7 @@ static bool ReadStatus(QlhsStatus &out) {
 }
 
 static void SendCmd(int cmd) {
+  if (cmd == MAP_TOGGLE) { g_map = !g_map; return; }
   if (!g_shm) return;
   if (cmd == MARK_SELECT_STATION) { g_bookmark_station++; return; }
   if (cmd == CAL_TOGGLE) { g_cal_ui = !g_cal_ui; return; }
@@ -630,6 +744,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
       return 0;
     }
     case WM_MOUSEMOVE: {
+      if (orbiting) {
+        RECT r; GetClientRect(h,&r);
+        if (r.right && r.bottom) Orbit(double(short(LOWORD(l)))*W/r.right,double(short(HIWORD(l)))*H/r.bottom);
+        g_ui=true;
+      }
       TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, h, 0};
       TrackMouseEvent(&t);
       int hit = WinHit(h, l);
@@ -643,7 +762,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_SETCURSOR:
       if (LOWORD(l) == HTCLIENT) return TRUE;  // WM_MOUSEMOVE sets it
       break;
-    case WM_LBUTTONDOWN: g_down = WinHit(h, l); SetCapture(h); return 0;
+    case WM_MOUSEWHEEL:
+      if (g_map) { zoom=std::clamp(zoom*std::pow(1.15,GET_WHEEL_DELTA_WPARAM(w)/120.),.5,5.); g_ui=true; }
+      return 0;
+    case WM_CAPTURECHANGED: orbiting=false; return 0;
+    case WM_LBUTTONDOWN: {
+      RECT r; GetClientRect(h,&r);
+      if (r.right && r.bottom) Orbit(double(short(LOWORD(l)))*W/r.right,double(short(HIWORD(l)))*H/r.bottom,true);
+      g_down=WinHit(h,l); SetCapture(h); return 0;
+    }
     case WM_LBUTTONUP: {
       ReleaseCapture();
       int hit = WinHit(h, l);
@@ -836,12 +963,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         float mx = ev.data.mouse.x, my = H - ev.data.mouse.y;  // overlay mouse y is from the bottom
         switch (ev.eventType) {
           case vr::VREvent_MouseMove: {
+            if (orbiting) { Orbit(mx,my); g_ui=true; }
             int h = HitAt(mx, my);
             if (h != pg.hover) { pg.hover = h; g_ui = true; }
             break;
           }
-          case vr::VREvent_MouseButtonDown: down = HitAt(mx, my); break;
+          case vr::VREvent_MouseButtonDown: Orbit(mx,my,true); down = HitAt(mx, my); break;
           case vr::VREvent_MouseButtonUp: {
+            orbiting=false;
             int h = HitAt(mx, my);
             if (h >= 0 && h == down) { SendCmd(pg.buttons[h].cmd); g_ui = true; }
             down = -1;

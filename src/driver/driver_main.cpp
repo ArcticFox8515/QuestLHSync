@@ -706,6 +706,36 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     }
   }
 
+  static QlhsScene Scene(double now) {
+    QlhsScene scene{};
+    auto point = [](V3 p) { return QlhsPoint{p.x, p.y, p.z}; };
+    V3 head;
+    M3 R;
+    const auto &poses = g_sync->poses();
+    if (poses.Latest(head, nullptr, &R)) {
+      scene.head_valid = 1;
+      scene.head = point(head);
+      scene.forward = point(R.col(2) * -1);
+      scene.right = point(R.col(0));
+    }
+    const auto &map = g_sync->Scene();
+    for (auto &l : map.lights) {
+      if (scene.lights >= 128) break;
+      scene.light[scene.lights++] = {point(l.p), point(l.normal), l.radius, l.Quality()};
+    }
+    for (auto &ray : map.recent) {
+      if (now - ray.time > .35 || scene.rays >= 64) continue;
+      auto l = map.Find(ray.owner);
+      scene.ray[scene.rays++] = {point(ray.o), point(ray.o + ray.d * (l ? norm(l->p - ray.o) : 3.))};
+    }
+    auto &m = map.best;
+    for (auto &[key, s] : m.layout) {
+      if (scene.stations >= 16) break;
+      scene.station[scene.stations++] = {point(m.pose.Apply(s.p)), point(Ry(m.pose.yaw) * s.axis), int(m.ids.count(key))};
+    }
+    return scene;
+  }
+
   void Publish(double now) {
     if (!g_st) return;
     Sync::Status s = g_sync->GetStatus(now);
@@ -726,10 +756,12 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     else if (s.nstations < 2) state = QLHS_NO_STATIONS;
     else if (s.locked) state = QLHS_LOCKED;
     else state = QLHS_ACQUIRING;
+    auto scene=Scene(now);
     QlhsStatus *t = g_st;
     InterlockedIncrement((volatile LONG *)&t->seq);  // odd: writing
     MemoryBarrier();
     t->state = state;
+    t->scene = scene;
     t->updated = now;
     Copy(t->hmd, sizeof t->hmd, model);
     Copy(t->hmd_system, sizeof t->hmd_system, system);

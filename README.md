@@ -82,25 +82,23 @@ Each device has its own file in
 Start SteamVR as usual. QuestLHSync finds the headset by itself. Its page is in
 the SteamVR dashboard, with a copy on the desktop.
 
-The first time, look around so the cameras catch both base stations (the
-Frame uses only its two upper cameras: the lower pair looks at the floor, not
-at the base stations). It locks within about half a minute,
-and after that starts from the saved alignment. Wear a tracker or hold a
-controller meanwhile: when two base stations could be either way round, the
-devices you wear or hold decide.
+Move around so the cameras see each base station from several positions.
+QuestLHSync triangulates stationary lights in headset space, then matches
+SteamVR's rigid station layout to them using position, facing direction and
+the quality of each light's fit. It needs at least two matches. Seeing a third
+station helps distinguish similar layouts. The Steam Frame uses its two upper
+cameras. The next session can start from the saved alignment while it rebuilds
+the light map.
 
-With three base stations, glance at the third one too. By default QuestLHSync
-aligns by a turn about the vertical and a shift alone (`sharedUp`): SteamVR's
-lighthouse space and the headset's are both taken as level, and the base
-stations stay as SteamVR places them. With `sharedUp` off, the reference frame
-keeps whatever tilt SteamVR's lighthouse space had when it was first
-seen, and with two base stations in view a tilt of 1.5° puts trackers on the
-floor 15 cm to the side. Once the cameras have seen three base stations well
-enough to tell, QuestLHSync then levels the reference frame with the headset's
-gravity and keeps the level in `stations.json`. With two, the lighthouse
-controllers' and trackers' accelerometers level it as they move about.
+By default both spaces are taken as level (`sharedUp`), so the match applies
+yaw and translation. With `sharedUp` off, QuestLHSync can also use the saved
+reference frame and gravity readings from lighthouse devices.
 
 - **Pause corrections** holds lighthouse devices where they are.
+- **3D light map** replaces the cards and log with a live view. The green headset
+  points forward, blue rays show recent sightings, cyan hemispheres show lights,
+  and orange squares show estimated stations. Dim squares are projections.
+  Drag to rotate; use the desktop scroll wheel to zoom. Toggle again to return.
 - **Record session** saves what the driver receives, and what it makes of it, to a file in
   `%LOCALAPPDATA%\QuestLHSync\recordings` (the newest ten are kept), for bug reports and for checking a change of
   behaviour. While recording, buttons mark what you do (room lights, a base station switched off or on, alignment
@@ -108,8 +106,7 @@ controllers' and trackers' accelerometers level it as they move about.
 - **Force recalibrate** drops everything learned about the alignment and starts
   over, for when it sits stuck on a wrong fit. It clears the sightings, the fit,
   the headset's saved alignment and pose timing, and an automatic reference frame
-  (`stations.json`: pinned again from SteamVR's base stations, its level found
-  again). Lighthouse devices go back to SteamVR's own places until the cameras
+  (`stations.json` when tilt correction is enabled). Lighthouse devices go back to SteamVR's own places until the cameras
   have found the base stations again. A reference frame you measured yourself
   stays. It also drops a manual calibration.
 - **Calibrate manually** pins the base stations by a lighthouse device held on a headset-native controller, as
@@ -118,15 +115,12 @@ controllers' and trackers' accelerometers level it as they move about.
   Start. Move them about the room, turning them, until the bar fills (300 poses that differ from each other by
   2 cm or 5°). The yaw and shift that keep the tracker closest to its place on the controller are then worked out
   (if the poses don't spread enough to pin the yaw, the 50 least useful are dropped and 50 more collected, for up to
-  5 minutes),
-  and each base station is pinned where that puts it in the headset's space. The cameras keep finding the stations as
-  before, but a station found within 10 cm of its pinned place, or of the place it was first found at, stays pinned;
-  found further away, the headset's space moved (a playspace reset) and the pinned place moves with it. A station
-  SteamVR itself moves (its distance to the other stations changes by over 3 cm) is dropped for good. Lighthouse
-  devices are placed by the pinned stations as long as two are valid, otherwise by the optical alignment. A
-  calibration that doesn't hold the tracker within 6 cm of its place on the controller is refused. Nothing is saved
-  over a restart: a headset has no lasting playspace. Run it again, or press Clear pinned stations or Force
-  recalibrate, to drop it.
+  5 minutes). Each station's manual position and offset from its optical estimate are saved by serial in the
+  headset's `state.json.manual.json`. If the estimate is missing, the first later match establishes the offset.
+  With at least two calibrated stations present, their corrected positions determine the tracker transform.
+  Missing optical estimates hold their previous targets. Corrections of any size use the same exponential smoothing
+  around the headset (about 95% in three seconds). **Clear pinned stations** removes the saved offsets and returns
+  to optical alignment. **Force recalibrate** also clears the light map.
 
 What a headset's cameras have seen is kept per headset, in
 `%LOCALAPPDATA%\QuestLHSync\headsets\<model>-<id>\state.json` (the id is a hash
@@ -151,25 +145,42 @@ A recording is a text file, one record per line: the PC clock in nanoseconds, a 
 The `D` records:
 
 - `observation`: every camera spot with its camera, frame and blob (`id`), size, brightness, the pose it was matched to,
-  the ray in the world, and why it was not given to the solver (`still_head`, `fast_head`, `oversized`,
+  the ray in the world, and why it was not given to the solver (`fast_head`,
   `invalid_unprojection`, `missing_pose`, `unmapped_clock`, `missing_calibration`; `solver_added`: it was). `frame`:
   the clock mapping, pose timing and waiting frames behind it.
 - `raw_station`, `body_pose`, `station_health`, `device_pose`: SteamVR's base stations and devices as it gives them (before
   any frame), what it says of each base station (connected, valid, tracking result), and every device's pose as it came
   in and as it left (`device_pose`, 100 Hz at most per device: the world part, the driver's own part, and the
   transform applied).
-- `lock_quality`, `lock_station`, `layout`, `transform`, `timing`: once a second, whether the fit holds and how well, per
-  station support, the reference frame, the transform the lighthouse devices get, and the pose timing estimate.
+- `lock_quality`, `lock_station`, `transform`, `timing`: mapping score, matched light IDs and supporting rays,
+  applied transform and timing estimates.
 - `manual_cal_*`: a manual calibration's every accepted sample, its result, and once a second each pinned station
-  (found place, pinned place, the place it was first found at, whether it held or moved) and the transform it gives.
-- `history_*`, `solver_*`, `clock*`, `camera_calibration`, `initial`, `config`, `reference_initial`, `state_snapshot`: the
-  state at the start, so that a recording begun mid-session is still readable (30 s of head poses, the sightings and
-  camera poses the solver keeps).
+  (optical estimate, manual target and saved offset) and the transform it gives.
+- `light_map`, `light_source`, `light_ray`, `light_view`, `light_distinct`, `light_raw`, `light_station`, `light_fit`,
+  `light_pin`: existing sources, supporting observations, visibility, station layout, assignments and manual offsets
+  at recording start. Both the native replay and the browser light map read these records.
+- `history_*`, `clock*`, `camera_calibration`, `initial`, `config`, `reference_initial`, `state_snapshot`: initial
+  pose history, timing and configuration.
 - `record_loss` (the writer fell behind and dropped records, and how many) and `record_end` (the recording ended
   cleanly) are the last lines.
 
 The records go to the file from a thread of their own. Recordings hold base station and device serial numbers
 and the headset's, and the camera images' bright spots, not the images.
+
+Open [lightmap.html](src/tools/lightmap.html) locally with `lightmap.js` beside it and drop a recording onto the
+page to reconstruct lights from its `D observation` world rays and `P` headset poses. The viewer opens at the last
+frame with a pose. Scrub or press Play to watch the map develop. Click a light to inspect its fit; brightness shows
+confidence, and blue lines mark sightings in the latest frame from each camera. The floor is an adjustable estimate.
+
+The **Stations** overlay tests up to four light pairs per camera frame against SteamVR's raw station layout.
+The dashed line joins the initial pair. The solver matches additional stations to nearby lights and refits the
+rigid layout. Solid orange squares have a matched light; dashed squares are predictions. Orange arrows show
+the stations' forward directions. The panel shows each station's angle to the light's normal, distance across
+the light's axis and signed depth along its normal at the winning frame. Fitting and
+scoring treat 3 cm along the axis like 1 cm across it. **Manual** shows recorded calibration positions as green
+crosses and the full 3D distance (Δ) to each estimate. Manual calibration is used only for comparison.
+New lights must be at least 0.5 m from the headset. The station score discounts incomplete layouts and
+rejects matches whose station and light face opposite hemispheres.
 
 `python src/tools/recording.py SESSION.txt` summarises one; `--extract DIR` writes its calibration and saved files to
 `DIR`. To run it again through the driver's solver, and record that run to compare with:
@@ -180,9 +191,9 @@ python src\tools\recording.py SESSION.txt --extract replay
 out\qlhs_replay.exe SESSION.txt --calib replay\calibration.json --dir replay --pings --record replay\run.txt
 ```
 
-The replay starts from the recording's own start state (the clock, the head poses, the sightings and the fit the
-solver held when the recording began) and steps the solver at the times the live driver did, so with the same driver
-build its `lock_station` and `lock_quality` follow the recording's own (`--cold` leaves the start state out).
+Replay restores the initial map and timing unless you pass `--cold`. Older recordings start with an empty light map.
+The discovery buffer of unassigned rays and the exact scheduling of camera packets can differ from the live session.
+Use `--cal` to repeat manual calibrations from recorded device poses.
 
 `src/tools/viewer.html` opens in any browser (no server, nothing to install): load a recording, pick a
 headset-native device and a lighthouse device, and it draws their trajectories in 3D with a time slider and the
@@ -191,9 +202,6 @@ are drawn where the driver put them at the selected moment. It also draws the tr
 "ideal" alignment: the yaw and shift (scale 1, tilt untouched) that put the tracker closest to its fixed place on the
 native device over the time after the first `alignment_checked` bookmark, with how far off the applied alignment was
 by comparison.
-
-Replaying restores the saved files and the clock, not the solver's warm state (its rays and fit), so the first minute
-or so can differ from the live session.
 
 ## Settings
 
@@ -206,7 +214,7 @@ Optional, in `steamvr.vrsettings` under `"driver_questlhsync"`:
 | `headset` | `""` | A headset serial to prefer when several answer |
 | `anyHmd` | `false` | Use SteamVR's headset even when it isn't named a Quest Pro, 3, 3S or Steam Frame |
 | `record` | `false` | Record every session (same as the button) |
-| `sharedUp` | `true` | Align by a turn about the vertical and a shift alone, no levelling; `false` aligns the tilt too (`gravity` and the third-station level then apply) |
+| `sharedUp` | `true` | Align by yaw and translation; `false` also uses the tilt reference and optional gravity correction |
 | `gravity` | `true` | `false` turns levelling by the lighthouse devices' accelerometers off (only with `sharedUp` off) |
 | `steadyStations` | `true` | `false` lets SteamVR move base stations by each new measurement instead of their average |
 
@@ -224,8 +232,7 @@ With a wired headset (SteamVR's headset is a lighthouse one, or tracked by a dri
   headset hasn't restarted since the install:
   `systemctl --user restart steamvr.service`.
 - **"Waiting for base stations":** switch on a tracker or controller.
-- **"Finding the base stations" for a long time:** face each base station for a
-  few seconds.
+- **"Finding the base stations" for a long time:** take a few steps sideways while looking toward each station.
 
 ## Privacy and security
 

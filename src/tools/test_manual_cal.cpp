@@ -96,81 +96,24 @@ int main() {
   std::map<std::string, V3> raw{{"A", {0, 2, 0}}, {"B", {3, 2.2, 0.5}}, {"C", {1, 1.9, -3}}}, found;
   auto place = [&](double y, V3 b) { std::map<std::string, V3> r; for (auto &kv : raw) r[kv.first] = detail::RyV(y, kv.second) + b; return r; };
   auto ideal = place(yaw0, b0);
-  auto log = [](const std::string &s) { printf("  log: %s\n", s.c_str()); };
   {
     Lock lock;
     found = {{"A", ideal["A"] + V3{0.03, 0, 0}}, {"B", ideal["B"] + V3{0, 0.02, 0}}};  // C not found yet
     lock.Begin(yaw0, b0, raw, found);
     double yaw; V3 b; int used;
     assert(lock.Output(raw, yaw, b, &used) && used == 3 && std::fabs(Wrap(yaw - yaw0)) < 1e-9 && norm(b - b0) < 1e-9);
-    // optical jitter around the ideal place and around the first-found place: nothing moves
-    for (int i = 0; i < 20; i++) {
-      found = {{"A", ideal["A"] + V3{U(-.06, .06), U(-.06, .06), U(-.06, .06)}}, {"B", ideal["B"] + V3{U(-.06, .06), 0, 0}}};
-      lock.Update(raw, found, log);
-    }
-    assert(norm(lock.st["A"].ideal - ideal["A"]) < 1e-12 && norm(lock.st["B"].ideal - ideal["B"]) < 1e-12);
-    // C is found for the first time, near its ideal place: pinned there
-    found["C"] = ideal["C"] + V3{0.05, 0, 0};
-    lock.Update(raw, found, log);
-    assert(lock.st["C"].valid && lock.st["C"].has_f0);
-    // the headset's space jumps: every station found 0.8 m and a turn away; the ideals follow
-    double jy = 0.4; V3 jb{0.8, 0, -0.3};
-    found.clear();
-    for (auto &kv : ideal) found[kv.first] = detail::RyV(jy, kv.second) + jb;
-    lock.Update(raw, found, log);
-    for (auto &kv : ideal) assert(norm(lock.st[kv.first].ideal - found[kv.first]) < 0.06);  // each by what it was found at
-    assert(lock.Output(raw, yaw, b, &used) && used == 3);
-    for (auto &kv : raw) assert(norm(detail::RyV(yaw, kv.second) + b - found[kv.first]) < 0.08);
-    // then jitter about the new places holds again
-    auto moved = lock.st;
-    for (int i = 0; i < 10; i++) {
-      auto j = found;
-      for (auto &kv : j) kv.second = kv.second + V3{U(-.04, .04), U(-.04, .04), U(-.04, .04)};
-      lock.Update(raw, j, log);
-    }
-    for (auto &kv : moved) assert(norm(lock.st[kv.first].ideal - kv.second.ideal) < 1e-12);
-    // SteamVR moves C by 10 cm: C alone drops, the others stay and still give the output
-    auto r2 = raw; r2["C"] = r2["C"] + V3{0.1, 0, 0};
-    lock.Update(r2, found, log);
-    assert(!lock.st["C"].valid && lock.st["A"].valid && lock.st["B"].valid);
-    assert(lock.Output(r2, yaw, b, &used) && used == 2);
-  }
-  {  // two stations whose distance changes: both drop
-    Lock lock;
-    std::map<std::string, V3> two{{"A", raw["A"]}, {"B", raw["B"]}}, none;
-    lock.Begin(yaw0, b0, two, none);
-    auto r2 = two; r2["B"] = r2["B"] + V3{0.08, 0, 0};
-    lock.Update(r2, none, log);
-    assert(!lock.st["A"].valid && !lock.st["B"].valid);
-    double yaw; V3 b;
-    assert(!lock.Output(r2, yaw, b));
-  }
-  {  // found for the first time far from the ideal place: dropped at once
-    Lock lock;
-    std::map<std::string, V3> none;
-    lock.Begin(yaw0, b0, raw, none);
-    found = {{"A", ideal["A"] + V3{0.5, 0, 0}}, {"B", ideal["B"]}};
-    lock.Update(raw, found, log);
-    assert(!lock.st["A"].valid && lock.st["B"].valid && lock.st["B"].has_f0);
-  }
-  {  // no pose break or jump (follow off): the optical places wander 0.3 m, a station comes back far off: nothing changes
-    Lock lock;
-    lock.Begin(yaw0, b0, raw, {{"A", ideal["A"] + V3{0.25, 0, 0}}, {"B", ideal["B"] + V3{0.25, 0, 0}}});
-    auto before = lock.st;
-    for (int i = 0; i < 5; i++) {
-      found = {{"A", ideal["A"] + V3{0.0, 0.07, -0.15}}, {"B", ideal["B"] + V3{0.25, 0, 0}}, {"C", ideal["C"] + V3{0.3, 0.1, 0}}};
-      lock.Update(raw, found, log, {}, false);
-    }
-    for (auto &kv : before) assert(norm(lock.st[kv.first].ideal - kv.second.ideal) < 1e-12 && lock.st[kv.first].valid);
-    assert(lock.st["C"].valid);
-    double yaw; V3 b; int used;
-    assert(lock.Output(raw, yaw, b, &used) && used == 3 && std::fabs(Wrap(yaw - yaw0)) < 1e-9 && norm(b - b0) < 1e-9);
-    // then the space does move (follow on): the ideals go by what the places moved since the last look
-    found = {{"A", ideal["A"] + V3{0.0, 0.07, -0.15}}, {"B", ideal["B"] + V3{0.25, 0, 0}}, {"C", ideal["C"] + V3{0.3, 0.1, 0}}};
-    lock.Update(raw, found, log, {}, false);
-    for (auto &kv : found) kv.second = kv.second + V3{0.8, 0, 0};
-    lock.Update(raw, found, log, {}, true);
-    assert(norm(lock.st["A"].ideal - (ideal["A"] + V3{0.8, 0, 0})) < 1e-9);
+    V3 shift{1, -.2, .05};
+    found["C"] = ideal["C"] + shift;
+    assert(lock.Update(found));
+    for (auto &kv : found) kv.second += shift;
+    assert(!lock.Update(found));
+    assert(lock.Output(raw, yaw, b) && norm(b-b0-shift)<1e-9);
+    assert(!lock.Update({}));
+    assert(lock.Output(raw, yaw, b) && norm(b-b0-shift)<1e-9);
+    for (auto &kv : found) kv.second = kv.second-shift;
+    lock.Update(found);
+    assert(lock.Output(raw, yaw, b) && norm(b-b0)<1e-9);
+    assert(!lock.Output({{"A",raw["A"]}},yaw,b));
   }
   printf("manual_cal: ok\n");
 }

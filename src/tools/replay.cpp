@@ -83,6 +83,7 @@ int main(int argc, char **argv) {
         char *sp = strchr(l2, ' ');
         if (!sp || sp[1] == 0 || sp[2] != ' ') continue;
         long long ts = atoll(l2);
+        if (!strncmp(sp+1,"I recording_schema ",19)) ts0=ts;
         if (sp[1] != 'D' && sp[1] != 'J') continue;  // (the first record, "I", is stamped a moment before them)
         if (ts0 < 0) ts0 = ts;
         if (!strncmp(sp + 1, "D lock_quality ", 15)) steps.push_back(ts / 1e9);
@@ -131,6 +132,8 @@ int main(int argc, char **argv) {
   if (!f) { fprintf(stderr, "can't open %s\n", log.c_str()); return 1; }
   static char line[1 << 16];
   std::map<std::string, std::pair<V3, M3>> raw;
+  double raw_time = -1;
+  bool raw_pending = false;
   double next_tick = 0, next_print = 0;
   size_t si = 0;  // the next of the live driver's steps
   long nl = 0;
@@ -163,7 +166,17 @@ int main(int argc, char **argv) {
           sync.OnCalPose(dev, ts, V3{p[0], p[1], p[2]}, Quat{q[0], q[1], q[2], q[3]});
       }
     }
-    if (kind == 'P') {
+    if (kind=='D' && !strncmp(rest,"raw_station ",12)) {
+      char key[128]; V3 p; Quat q;
+      if (sscanf(rest+12,"serial=%127s p=%lf,%lf,%lf q=%lf,%lf,%lf,%lf",key,&p.x,&p.y,&p.z,&q.w,&q.x,&q.y,&q.z)==8) {
+        if (pc!=raw_time) raw.clear();
+        raw_time=pc; raw_pending=true;
+        raw[key]={p,ToM3(q)};
+      }
+    } else if (kind=='D' && raw_pending && !strncmp(rest,"lock_quality ",13)) {
+      sync.SetStationsRaw(raw);
+      raw_pending=false;
+    } else if (kind == 'P') {
       int idx;
       double m[12];
       if (sscanf(rest, "%d %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf", &idx, &m[0], &m[1], &m[2], &m[3], &m[4], &m[5],
@@ -173,7 +186,7 @@ int main(int argc, char **argv) {
           for (int c = 0; c < 3; c++) R.m[r][c] = m[r * 4 + c];
         sync.OnHmdPose(pc, ToQuat(R), V3{m[3], m[7], m[11]});
       }
-    } else if (kind == 'S') {
+    } else if (kind == 'S' && raw_time<0) {
       char serial[64];
       double v[7];
       int ch = 0;

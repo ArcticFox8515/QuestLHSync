@@ -3,8 +3,7 @@
 // A lighthouse tracker is held on (or worn with) a headset-native controller and moved about. Every sample pairs the
 // tracker's pose in SteamVR's lighthouse space with the controller's pose in the headset's space. The yaw and shift
 // that put the tracker closest to its fixed place on the controller (scale 1, tilt untouched) is the ideal alignment,
-// and the base stations in it are the ideal base stations: each keeps its ideal place (Lock) however the optical
-// estimate of the stations wanders about, and the transform lighthouse devices get comes from them.
+// and each station keeps its offset from the optical estimate.
 //
 // Pure functions and plain data, so tests can run them without the driver.
 #pragma once
@@ -24,9 +23,6 @@ constexpr int kRetryDrop = 50;                     // when the yaw isn't pinned:
 constexpr double kNovelPos = 0.02, kNovelDeg = 5;  // m, deg: a controller pose this close to an accepted one adds nothing
 constexpr double kMaxP95 = 0.06;                   // m: the tracker off its place on the controller, 95th percentile
 constexpr double kYawSpread = 0.01;                // m: the rms error must rise this much with the yaw 5 deg off
-constexpr double kHold = 0.10;                     // m: a found station this near its ideal place or its first-found place stays put
-constexpr double kRawTol = 0.03;                   // m: SteamVR's station-to-station distances against the calibration's
-constexpr int kFoundSupport = 10;                  // sightings that fit a station for its optical place to count
 
 struct Sample {
   V3 pt;  // tracker, lighthouse space
@@ -184,19 +180,12 @@ inline Fit Calibrate(const std::vector<Sample> &all) {
 
 // ---------------------------------------------------------------- the stations
 struct Station {
-  V3 raw0;           // SteamVR's pose at the calibration
-  V3 ideal;          // where it is in the headset's space: the ideal alignment's, followed through jumps
-  V3 f0;             // its optical place when last pinned, once found
-  bool has_f0 = false;
-  bool valid = true;
+  V3 ideal, offset;  // manual position and fixed correction in headset coordinates
+  bool anchored = false;
 };
 
-// What each station is held at. A found station within kHold of its ideal place (it circles about it) or of f0 (it
-// jitters about where it was first found) stays; further, the headset's space moved and the ideal place moves with
-// it by as much as the station did. A station SteamVR itself moves (its distances to the others change) is dropped.
 class Lock {
  public:
-  using Log = std::function<void(const std::string &)>;
   std::map<std::string, Station> st;
 
   bool active() const { return !st.empty(); }
@@ -207,58 +196,28 @@ class Lock {
     st.clear();
     for (const auto &kv : raw) {
       Station s;
-      s.raw0 = kv.second;
       s.ideal = detail::RyV(yaw, kv.second) + b;
       auto f = found.find(kv.first);
-      if (f != found.end()) { s.f0 = f->second; s.has_f0 = true; }
+      if (f != found.end()) { s.offset = s.ideal - f->second; s.anchored = true; }
       st[kv.first] = s;
     }
   }
 
-  // Once a second. raw: SteamVR's stations now; found: the optical places of those with support now.
-  // info(serial, text): what was done, for the recording.
-  // follow: the headset's space may have moved (a pose break, a jump in the Quest's tracking). Without it the ideal
-  // places stay as calibrated, whatever the optical places do: they wander by 0.2 m or more along the line of sight to
-  // a station when the head has hardly moved, and that is no reason to touch a calibration.
-  void Update(const std::map<std::string, V3> &raw, const std::map<std::string, V3> &found, const Log &log,
-              const std::function<void(const std::string &, const char *, V3, double, double)> &info = {},
-              bool follow = true) {
-    std::vector<std::string> bad;  // by SteamVR's own distances, all at once
-    for (auto &a : st) {
-      if (!a.second.valid || !raw.count(a.first)) continue;
-      int pairs = 0, off = 0;
-      for (auto &b : st) {
-        if (&a == &b || !b.second.valid || !raw.count(b.first)) continue;
-        pairs++;
-        double now = norm(raw.at(a.first) - raw.at(b.first)), was = norm(a.second.raw0 - b.second.raw0);
-        off += std::fabs(now - was) > kRawTol;
+  // Anchor once, even when optical acquisition finishes after calibration.
+  // Missing estimates hold their last target. Output smoothing happens after
+  // the rigid fit so that changes in the raw SteamVR layout are eased too.
+  bool Update(const std::map<std::string, V3> &found) {
+    bool anchored = false;
+    for (auto &[key, s] : st) {
+      auto f = found.find(key);
+      if (f == found.end()) continue;
+      if (!s.anchored) {
+        s.offset = s.ideal - f->second;
+        s.anchored = anchored = true;
       }
-      if (pairs && off == pairs) bad.push_back(a.first);
+      s.ideal = f->second + s.offset;
     }
-    for (const std::string &s : bad) {
-      st[s].valid = false;
-      log("manual calibration: base station " + s + " moved in SteamVR: its pinned place is dropped");
-    }
-    for (auto &kv : st) {
-      Station &s = kv.second;
-      auto f = found.find(kv.first);
-      if (!s.valid || f == found.end()) continue;
-      V3 p = f->second;
-      double di = norm(p - s.ideal), d0 = s.has_f0 ? norm(p - s.f0) : 0;
-      const char *what = "hold";
-      if (!follow) {  // nothing moves the ideal places; f0 follows the optical place, so a later move is measured from here
-        s.f0 = p;
-        s.has_f0 = true;
-      } else if (!s.has_f0) {  // found for the first time since the calibration
-        if (di < kHold) { s.f0 = p; s.has_f0 = true; what = "first"; }
-        else { s.valid = false; what = "dropped"; log("manual calibration: base station " + kv.first + " was found far from its pinned place: dropped"); }
-      } else if (std::min(di, d0) >= kHold) {
-        s.ideal = s.ideal + (p - s.f0);
-        s.f0 = p;
-        what = "moved";
-      }
-      if (info) info(kv.first, what, p, di, d0);
-    }
+    return anchored;
   }
 
   // The yaw and shift that put the raw places of the valid stations (at least two, SteamVR's now) on their ideal places
@@ -266,7 +225,7 @@ class Lock {
     std::vector<V3> p, q;
     for (const auto &kv : st) {
       auto r = raw.find(kv.first);
-      if (kv.second.valid && r != raw.end()) { p.push_back(r->second); q.push_back(kv.second.ideal); }
+      if (r != raw.end()) { p.push_back(r->second); q.push_back(kv.second.ideal); }
     }
     if (used) *used = (int)p.size();
     if (p.size() < 2) return false;

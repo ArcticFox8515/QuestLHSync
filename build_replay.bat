@@ -19,3 +19,5 @@ echo built out\qlhs_nettest.exe
 if not exist build\tests mkdir build\tests
 cl /nologo /O2 /EHsc /std:c++17 /MT /W3 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /Fobuild\tests\ src\tools\test_manual_cal.cpp /Fe:out\test_manual_cal.exe /link /NOLOGO || exit /b 1
 out\test_manual_cal.exe || exit /b 1
+cl /nologo /O2 /EHsc /std:c++17 /MT /W3 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /Fobuild\tests\ src\tools\test_lightmap.cpp build\replay\sync.obj /Fe:out\test_lightmap.exe /link /NOLOGO || exit /b 1
+out\test_lightmap.exe || exit /b 1

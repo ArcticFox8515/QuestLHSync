@@ -7,8 +7,8 @@
 #define QLHS_SHM_NAME L"Local\\QuestLHSync"
 #define QLHS_OVERLAY_MUTEX L"Local\\QuestLHSyncOverlay"
 #define QLHS_MAGIC 0x53484C51u  // "QLHS"
-#define QLHS_VERSION 4
-#define QLHS_RELEASE "1.26.1-af-fork"  // magisk/build_module.py reads it
+#define QLHS_VERSION 5
+#define QLHS_RELEASE "1.27.0-af-fork"  // magisk/build_module.py reads it
 
 enum QlhsState : int32_t {
   QLHS_STARTING = 0,
@@ -42,7 +42,7 @@ struct QlhsStation {
   char serial[32];
   int32_t support;    // sightings that fit it now
   int32_t anchor;     // 1: the reference frame's anchor station
-  int32_t measured;   // 1: sits where stations.json measured it
+  int32_t measured;   // 1: matched to a reconstructed source
   int32_t channel;    // its channel, 0: unknown
   double last_seen;   // s since the cameras last saw it, < 0: not yet
   double dist;        // m from the headset
@@ -57,6 +57,15 @@ struct QlhsDevice {
 };
 
 enum QlhsCalState : int32_t { QLHS_CAL_IDLE = 0, QLHS_CAL_COLLECTING, QLHS_CAL_DONE, QLHS_CAL_FAILED };
+
+struct QlhsPoint { double x,y,z; };
+struct QlhsScene {
+  int32_t head_valid, lights, rays, stations;
+  QlhsPoint head, forward, right;
+  struct Light { QlhsPoint p, normal; double radius, confidence; } light[128];
+  struct Ray { QlhsPoint origin, end; } ray[64];
+  struct Station { QlhsPoint p, forward; int32_t matched; } station[16];
+};
 
 struct QlhsStatus {
   uint32_t magic, version;
@@ -93,6 +102,7 @@ struct QlhsStatus {
   int32_t cal_valid, cal_total, pad3;  // pinned stations still valid, of all
   QlhsDevice dev[12];
   char cal_msg[160];
+  QlhsScene scene;
   volatile int32_t cmd_seq;  // overlay -> driver
   int32_t cmd;
   int32_t cmd_arg[2];
