@@ -1,0 +1,109 @@
+// Run after build_replay.bat: node src/tools/test_lightmap.js [path/to/qlhs-20261218-202126.txt]
+// Exercise the browser worker using the native snapshot fixture.
+'use strict';
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const vm=require('node:vm');
+const path=require('node:path');
+const fixture=fs.readFileSync('build/tests/map/snapshot.txt','utf8');
+const worker=fs.readFileSync(path.join(__dirname,'lightmap.js'),'utf8');
+
+async function run() {
+  let result;
+  const self={postMessage(data) { result=structuredClone(data); }};
+  async function match(name) {
+    vm.runInNewContext(worker+'\nreconstruct();',{self,TextDecoder});
+    await self.onmessage({data:new Blob([fs.readFileSync('build/tests/map/'+name+'.txt')])});
+    assert(!result.error,result.error);
+    const mapping=result.mappings.at(-1);
+    return {score:result.frames.at(-1).score,
+      ids:Object.fromEntries(mapping.stations.map(s=>[s.serial,s.light+1]))};
+  }
+  const faded=await match('faded'), nearby=await match('nearby');
+  const better=await match('better');
+  const low=await match('fit10'), high=await match('fit53');
+  console.log('retained',faded.score,'nearby',nearby.ids.A,'49/10/45',low.score,'49/53/45',high.score);
+  assert(Math.abs(faded.score-(1+Math.exp(-2))*.5)<1e-9);
+  assert.deepEqual(better.ids,{A:3,B:4});
+  assert(Math.abs(better.score-.8)<1e-9);
+  assert.deepEqual(nearby.ids,{A:3,B:2});
+  assert.deepEqual(low.ids,{F763:49,'14F7':10,'6EA8':45});
+  assert.deepEqual(high.ids,{F763:49,'14F7':53,'6EA8':45});
+  assert(high.score>low.score && Math.abs(low.score-.62608)<1e-4 && Math.abs(high.score-.64202)<1e-4);
+  vm.runInNewContext(worker+'\nreconstruct();',{self,TextDecoder});
+  const frame=(seq,t)=>`${t}000000 P 0 1 0 0 0 0 1 0 0 0 0 1 0\n${t}000000 D frame cam=2 seq=${seq} pose_t=${t/1000} blobs=0\n`;
+  // The initial source has moved 1 cm since the saved pin. Later diagnostic
+  // output claims a giant jump, but no input to the solver justifies it.
+  let text=fixture.replace('light_source id=1 p=-1,0,2','light_source id=1 p=-1,0.01,2');
+  text+='100060000000 D manual_cal_station serial=A valid=1 present=1 ideal=99,99,99\n';
+  text+='100060000000 D manual_cal_output active=1 stations=2 yaw_deg=180 b=99,99,99\n';
+  text+=frame(2,100100);
+  // Force the matcher to exchange source IDs by exchanging the raw layout.
+  text+='100110000000 D raw_station serial=A p=1,0,2 q=1,0,0,0\n';
+  text+='100110000000 D raw_station serial=B p=-1,0,2 q=1,0,0,0\n';
+  text+=frame(3,100150);
+  text+='100160000000 D manual_cal_result ok=1 yaw_deg=0 b=0,0.25,0\n';
+  text+=frame(4,100200);
+  text+='100210000000 J event "manual calibration: cleared, back to the optical alignment"\n';
+  text+=frame(5,100250);
+  await self.onmessage({data:new Blob([text])});
+  assert(!result.error,result.error);
+  const state=i=>result.manual.findLast(m=>m.frame<=i);
+  assert(Math.abs(state(0).fit.offset[1])<1e-9);
+  assert.deepEqual(state(1),state(0));
+  assert.deepEqual(state(2).stations.map(s=>s.light+1),[3,1]);
+  assert.deepEqual(state(2).stations.map(s=>s.p),state(0).stations.map(s=>s.p));
+  assert(Math.abs(state(3).fit.offset[1]-.25)<1e-9);
+  assert.equal(state(4).stations.length,0);
+  // A larger movement clears the existing margin once the saved fit is rescored.
+  const moved=fixture.replace('light_source id=1 p=-1,0,2','light_source id=1 p=-1,0.06,2');
+  vm.runInNewContext(worker+'\nreconstruct();',{self,TextDecoder});
+  await self.onmessage({data:new Blob([moved])});
+  assert(!result.error,result.error);
+  assert(result.mappings.at(-1).stations.every(s=>Math.abs(s.p[1]-.03)<1e-9));
+  assert(Math.abs(state(0).fit.offset[1]-.03)<1e-9);
+  // Only A changes source. B's estimate moves with the shared fit, but its
+  // manual position must stay fixed and its offset must absorb the movement.
+  const handoff=fs.readFileSync('build/tests/map/nearby.txt','utf8').replace('100050000000 P',
+    '100000000000 D light_pin serial=A ideal=-1,0,2 offset=0,0,0 anchored=1 light=1 ref=station recovering=0\n'+
+    '100000000000 D light_pin serial=B ideal=1,0,2 offset=0,0,0 anchored=1 light=2 ref=station recovering=0\n100050000000 P');
+  vm.runInNewContext(worker+'\nreconstruct();',{self,TextDecoder});
+  await self.onmessage({data:new Blob([handoff])});
+  assert(!result.error,result.error);
+  assert.deepEqual(state(0).stations.map(s=>s.light+1),[3,2]);
+  for(const pin of state(0).stations) {
+    const estimate=result.mappings.at(-1).stations.find(s=>s.serial===pin.serial);
+    assert(estimate.p[1]>.01);
+    assert.equal(pin.p[1],0);
+    assert(Math.abs(pin.offset[1]+estimate.p[1])<1e-9);
+  }
+  // Same IDs, same source positions, but a changed automatic estimate.
+  const drift=fixture.replace('yaw=0 offset=0,0,0','yaw=0 offset=0,0.012,0');
+  assert.notEqual(drift,fixture);
+  vm.runInNewContext(worker+'\nreconstruct();',{self,TextDecoder});
+  await self.onmessage({data:new Blob([drift])});
+  assert(!result.error,result.error);
+  assert(Math.abs(result.manual.at(-1).fit.offset[1]-.012)<1e-9);
+  if(process.argv[2]) {
+    // The original recording is private. The native TrackingSpaceReset test
+    // covers the same sequence without needing the file.
+    vm.runInNewContext(worker+'\nreconstruct();',{self,TextDecoder});
+    await self.onmessage({data:new Blob([fs.readFileSync(process.argv[2])])});
+    assert(!result.error,result.error);
+    const at=t=>state(result.frames.findLastIndex(f=>f.t<=t));
+    const before=at(144), partial=at(167), after=at(175);
+    assert.equal(before.stations.length,3);
+    assert(partial.stations.every(s=>s.recovering));
+    assert(after.stations.every(s=>!s.recovering));
+    assert(Math.abs(after.fit.yaw*180/Math.PI+71.7)<.3);
+    for(const old of before.stations) {
+      const pin=s=>s.stations.find(p=>p.serial===old.serial);
+      assert.deepEqual(pin(partial).p,old.p);
+      assert.deepEqual(pin(after).offset,old.offset);
+      assert.notEqual(pin(after).light,old.light);
+      assert.notDeepEqual(pin(after).p,old.p);
+    }
+  }
+  console.log('lightmap viewer: ok');
+}
+run().catch(e=>{ console.error(e); process.exitCode=1; });

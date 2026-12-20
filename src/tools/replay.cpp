@@ -28,6 +28,7 @@
 int main(int argc, char **argv) {
   std::string log, calib, dir, outp, xfp, record, perstep;
   bool learn = false, learn_grid = false, pings = false, tilt = false, cold = false, grid_ticks = false, cal = false;
+  bool cal_results = false;
   double expo = -1;
   std::map<std::string, int> chans;
   for (int i = 1; i < argc; i++) {
@@ -49,11 +50,13 @@ int main(int argc, char **argv) {
     else if (a == "--pings") pings = true;
     else if (a == "--per-step" && i + 1 < argc) perstep = argv[++i];  // each solver step: lock, cond, n, the stations' support
     else if (a == "--cal") cal = true;  // run the recording's manual calibration from its own poses
+    else if (a == "--cal-results") cal_results = true;  // isolate tracking after each recorded successful fit
     else if (a == "--cold") cold = true;  // ignore the recording's start state
     else if (a == "--grid-ticks") grid_ticks = true;  // tick every 0.05 s, not at the recording's steps
     else log = a;
   }
   if (log.empty() || calib.empty()) { fprintf(stderr, "usage: qlhs_replay <log> --calib file --dir statedir [--out f] [--learn] [--expo s] [--tilt] [--record f]\n"); return 2; }
+  if (cal && cal_results) { fprintf(stderr, "choose either --cal or --cal-results\n"); return 2; }
   std::ifstream cf(calib, std::ios::binary);
   std::stringstream ss;
   ss << cf.rdbuf();
@@ -153,6 +156,19 @@ int main(int argc, char **argv) {
     }
     tnow = pc;
     nl++;
+    if (kind == 'D' && !strncmp(rest, "connection_reset ", 17)) {
+      sync.HeadsetReset();
+      sync.Rec(pc, "D %s", rest);
+    }
+    if (cal_results && kind == 'D' && !strncmp(rest, "manual_cal_result ", 18)) {
+      manualcal::Fit fit{};
+      if (sscanf(rest, "manual_cal_result ok=1 samples=%d yaw_deg=%lf b=%lf,%lf,%lf m=%lf,%lf,%lf median_m=%lf p95_m=%lf",
+                 &fit.n, &fit.yaw, &fit.b.x, &fit.b.y, &fit.b.z, &fit.m.x, &fit.m.y, &fit.m.z, &fit.median, &fit.p95) == 10) {
+        fit.ok = true;
+        fit.yaw /= kDeg;
+        sync.CalApply(fit);
+      }
+    }
     if (kind == 'D' && cal) {  // the recording's manual calibration: its start, and the two devices' poses
       if (!strncmp(rest, "manual_cal_start ", 17)) {
         int rd, td;

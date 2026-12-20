@@ -1182,6 +1182,7 @@ Sync::Sync(SyncConfig cfg, LogFn log)
 Sync::~Sync() { SetRecord(nullptr); }
 
 void Sync::LoadState() {
+  saved_manual_.clear();
   quest_.clear();
   {
     std::lock_guard<std::mutex> g(st_m_);
@@ -1198,7 +1199,8 @@ void Sync::LoadState() {
     for (auto &[key, row] : d.o) {
       auto v = row.nums();
       if (v.size() == 7 && std::all_of(v.begin(), v.end(), [](double x) { return std::isfinite(x); }))
-        cal_lock_.st[key] = {{v[0], v[1], v[2]}, {v[3], v[4], v[5]}, v[6] != 0};
+        // Cold starts have a new light map. Bind its first match to the saved target.
+        cal_lock_.st[key] = {{v[0], v[1], v[2]}, {v[3], v[4], v[5]}};
     }
   }
   d = JVal{};
@@ -1225,9 +1227,11 @@ void Sync::SaveManual() {
     if (text.size() > 1) text += ",";
     text += "\n  " + JsonString(key) +
             Fmt(": [%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,%d]", s.ideal.x, s.ideal.y, s.ideal.z, s.offset.x, s.offset.y, s.offset.z,
-                s.anchored);
+                s.light != 0);
   }
-  if (!WriteFileAtomic(state_path_ + ".manual.json", text + "\n}\n")) log_("Could not save manual station offsets");
+  if (text == saved_manual_) return;
+  if (WriteFileAtomic(state_path_ + ".manual.json", text + "\n}\n")) saved_manual_ = text;
+  else log_("Could not save manual station offsets");
 }
 
 void Sync::SaveState(const X4 &x, const std::map<std::string, V3> &cs, bool force) {
@@ -1557,8 +1561,8 @@ void Sync::SnapshotLights(double now) {
     Rec(now, "D light_fit score=%.12g a=%d b=%d yaw=%.12g offset=%.12g,%.12g,%.12g", m.score, m.a, m.b, m.pose.yaw,
         m.pose.offset.x, m.pose.offset.y, m.pose.offset.z);
   for (auto &[key, s] : cal_lock_.st)
-    Rec(now, "D light_pin serial=%s ideal=%.12g,%.12g,%.12g offset=%.12g,%.12g,%.12g anchored=%d", key.c_str(), s.ideal.x,
-        s.ideal.y, s.ideal.z, s.offset.x, s.offset.y, s.offset.z, s.anchored);
+    Rec(now, "D light_pin serial=%s ideal=%.12g,%.12g,%.12g offset=%.12g,%.12g,%.12g anchored=%d light=%d ref=station recovering=%d", key.c_str(), s.ideal.x,
+        s.ideal.y, s.ideal.z, s.offset.x, s.offset.y, s.offset.z, s.light != 0, s.light, s.recovering);
 }
 
 bool Sync::RestoreLight(const std::string &r) {
@@ -1586,9 +1590,12 @@ bool Sync::RestoreLight(const std::string &r) {
     if (id && map_.Find(id)) m.ids[key] = id;
     return true;
   }
-  if (sscanf(s, "pin serial=%127s ideal=%lf,%lf,%lf offset=%lf,%lf,%lf anchored=%d", key, &p.x, &p.y, &p.z, &n.x, &n.y, &n.z,
-             &flag) == 8) {
-    cal_lock_.st[key] = {p, n, flag != 0};
+  id = 0;
+  if (sscanf(s, "pin serial=%127s ideal=%lf,%lf,%lf offset=%lf,%lf,%lf anchored=%d light=%d", key, &p.x, &p.y, &p.z, &n.x, &n.y, &n.z,
+             &flag, &id) >= 8) {
+    // Older snapshots may use a light-relative offset. Keep the manual target
+    // and establish a station-relative correction on the first match.
+    cal_lock_.st[key] = {p, n, flag && strstr(s, " ref=station") && map_.Find(id) ? id : 0, strstr(s, " recovering=1") != nullptr};
     return true;
   }
   double score;
@@ -2042,14 +2049,6 @@ void Sync::CalCollect(double now) {
   }
 }
 
-// Include projected stations: their positions also follow the rigid layout.
-std::map<std::string, V3> Sync::FoundStations() const {
-  std::map<std::string, V3> out;
-  if (map_.best.score)
-    for (auto &[key, s] : map_.best.layout) out[key] = map_.best.pose.Apply(s.p);
-  return out;
-}
-
 void Sync::CalFinish(double now) {
   manualcal::Fit f = manualcal::Calibrate(cal_samples_);
   Rec(now, "D manual_cal_result ok=%d samples=%d yaw_deg=%.6f b=%.6f,%.6f,%.6f m=%.6f,%.6f,%.6f median_m=%.6f p95_m=%.6f max_m=%.6f why=%s",
@@ -2067,12 +2066,16 @@ void Sync::CalFinish(double now) {
     return;
   }
   cal_ref_ = cal_tgt_ = -1;
+  cal_samples_.clear();
+  CalApply(f);
+}
+
+void Sync::CalApply(const manualcal::Fit &f) {
   std::map<std::string, std::pair<V3, M3>> raw;
   {
     std::lock_guard<std::mutex> g(raw_m_);
     raw = raw_;
   }
-  cal_samples_.clear();
   if (!f.ok) {
     cal_state_ = 3;
     cal_msg_ = "Rejected: " + f.why;
@@ -2082,12 +2085,13 @@ void Sync::CalFinish(double now) {
   std::map<std::string, V3> r;
   for (const auto &kv : raw) r[kv.first] = kv.second.first;
   if (r.size()<2) { cal_state_=3; cal_msg_="Need at least two base stations"; return; }
-  auto found = FoundStations();
-  cal_lock_.Begin(f.yaw, f.b, r, found);
+  cal_lock_.Begin(f.yaw, f.b, r, map_);
+  int found = 0;
+  for (auto &[key, s] : cal_lock_.st) found += s.light != 0;
   SaveManual();
   cal_state_ = 2;
   cal_msg_ = Fmt("Done: the tracker stays within %.1f cm (median %.1f) of its place; %d base stations pinned, %d found",
-                 f.p95 * 100, f.median * 100, (int)r.size(), (int)found.size());
+                 f.p95 * 100, f.median * 100, (int)r.size(), found);
   log_(Fmt("manual calibration: yaw %+.2f deg, mount %.1f cm; ", f.yaw * kDeg, norm(f.m) * 100) + cal_msg_);
   cal_trace_ = -1e18;
 }
@@ -2099,8 +2103,7 @@ void Sync::CalStep(const std::map<std::string, std::pair<V3, M3>> &raw, double n
   }
   std::map<std::string, V3> r;
   for (const auto &kv : raw) r[kv.first] = kv.second.first;
-  auto found = FoundStations();
-  if (cal_lock_.Update(found)) SaveManual();
+  if (cal_lock_.Update(map_)) SaveManual();
   double yaw = 0;
   V3 b;
   int used = 0;
@@ -2114,13 +2117,13 @@ void Sync::CalStep(const std::map<std::string, std::pair<V3, M3>> &raw, double n
   cal_trace_ = now;
   for (const auto &kv : cal_lock_.st) {
     const manualcal::Station &s = kv.second;
-    auto f = found.find(kv.first);
-    V3 p = f != found.end() ? f->second : V3{NAN, NAN, NAN};
+    V3 p{NAN, NAN, NAN};
+    int light = map_.MatchedStation(kv.first, p);
     Rec(now,
         "D manual_cal_station serial=%s present=%d valid=1 found=%d found_p=%.9f,%.9f,%.9f ideal=%.9f,%.9f,%.9f "
-        "offset=%.9f,%.9f,%.9f anchored=%d",
-        kv.first.c_str(), r.count(kv.first) != 0, f != found.end(), p.x, p.y, p.z, s.ideal.x, s.ideal.y, s.ideal.z,
-        s.offset.x, s.offset.y, s.offset.z, s.anchored);
+        "offset=%.9f,%.9f,%.9f anchored=%d light=%d",
+        kv.first.c_str(), r.count(kv.first) != 0, light != 0, p.x, p.y, p.z, s.ideal.x, s.ideal.y, s.ideal.z,
+        s.offset.x, s.offset.y, s.offset.z, s.light != 0, s.light);
   }
   Rec(now, "D manual_cal_output active=%d stations=%d yaw_deg=%.6f b=%.6f,%.6f,%.6f", ok, used, yaw * kDeg, b.x, b.y, b.z);
 }
@@ -2226,7 +2229,7 @@ Transform Sync::Tick(double now) {
   int brk = poses_.brk_id();
   if (brk != brk_seen_) {
     brk_seen_ = brk;
-    map_ = LightMap{};
+    map_.ResetTracking();
     log_("HMD pose break: rebuilding light map");
   }
   if (pending.empty()) map_.Match(layout_);
@@ -2293,6 +2296,7 @@ Transform Sync::Tick(double now) {
     if (locked_ && now-last_save_>10) {
       last_save_ = now;
       SaveState(x, cs);
+      if (cal_lock_.active()) SaveManual();  // checkpoint motion since the last assignment change
     }
     // timing: every 15 s on a well-pinned alignment (under 0.4 deg: a wrong timing spreads the sightings itself, and
     // a Frame's at -6.2 ms sat at 0.33, where 0.3 kept it from ever being corrected)

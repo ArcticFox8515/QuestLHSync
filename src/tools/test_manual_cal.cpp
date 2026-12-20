@@ -93,25 +93,35 @@ int main() {
     assert(Novel(have, turned));
   }
   // the stations: three in lighthouse space, the ideal alignment puts them in the headset's
-  std::map<std::string, V3> raw{{"A", {0, 2, 0}}, {"B", {3, 2.2, 0.5}}, {"C", {1, 1.9, -3}}}, found;
+  std::map<std::string, V3> raw{{"A", {0, 2, 0}}, {"B", {3, 2.2, 0.5}}, {"C", {1, 1.9, -3}}};
   auto place = [&](double y, V3 b) { std::map<std::string, V3> r; for (auto &kv : raw) r[kv.first] = detail::RyV(y, kv.second) + b; return r; };
   auto ideal = place(yaw0, b0);
   {
     Lock lock;
-    found = {{"A", ideal["A"] + V3{0.03, 0, 0}}, {"B", ideal["B"] + V3{0, 0.02, 0}}};  // C not found yet
+    LightMap found;
+    found.best.score = .8;
+    found.best.pose = {yaw0, b0};
+    for (auto &[key,p] : raw) found.best.layout[key].p = p;
+    auto add = [&](std::string key, V3 p) {
+      auto &l = found.lights.emplace_back();
+      l.p = p;
+      l.id = found.best.ids[key] = found.nextId++;
+    };
+    add("A", ideal["A"] + V3{0.03, 0, 0});
+    add("B", ideal["B"] + V3{0, 0.02, 0});
     lock.Begin(yaw0, b0, raw, found);
     double yaw; V3 b; int used;
     assert(lock.Output(raw, yaw, b, &used) && used == 3 && std::fabs(Wrap(yaw - yaw0)) < 1e-9 && norm(b - b0) < 1e-9);
     V3 shift{1, -.2, .05};
-    found["C"] = ideal["C"] + shift;
+    add("C", ideal["C"] + shift);
     assert(lock.Update(found));
-    for (auto &kv : found) kv.second += shift;
+    found.best.pose.offset += shift;
     assert(!lock.Update(found));
     assert(lock.Output(raw, yaw, b) && norm(b-b0-shift)<1e-9);
-    assert(!lock.Update({}));
-    assert(lock.Output(raw, yaw, b) && norm(b-b0-shift)<1e-9);
-    for (auto &kv : found) kv.second = kv.second-shift;
+    found.best.pose.offset = b0;
     lock.Update(found);
+    assert(lock.Output(raw, yaw, b) && norm(b-b0)<1e-9);
+    assert(lock.Update({}));
     assert(lock.Output(raw, yaw, b) && norm(b-b0)<1e-9);
     assert(!lock.Output({{"A",raw["A"]}},yaw,b));
   }

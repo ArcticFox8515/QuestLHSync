@@ -3,7 +3,7 @@
 // A lighthouse tracker is held on (or worn with) a headset-native controller and moved about. Every sample pairs the
 // tracker's pose in SteamVR's lighthouse space with the controller's pose in the headset's space. The yaw and shift
 // that put the tracker closest to its fixed place on the controller (scale 1, tilt untouched) is the ideal alignment,
-// and each station keeps its offset from the optical estimate.
+// and each station keeps its offset from the automatic rigid fit while all light assignments hold.
 //
 // Pure functions and plain data, so tests can run them without the driver.
 #pragma once
@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-#include "mathx.h"
+#include "lightmap.h"
 
 namespace manualcal {
 
@@ -181,49 +181,80 @@ inline Fit Calibrate(const std::vector<Sample> &all) {
 // ---------------------------------------------------------------- the stations
 struct Station {
   V3 ideal, offset;  // manual position and fixed correction in headset coordinates
-  bool anchored = false;
+  int light = 0;  // only meaningful within this reconstruction session
+  bool recovering = false;  // offset is valid, but the old headset coordinates aren't
 };
 
 class Lock {
  public:
   std::map<std::string, Station> st;
+  unsigned generation = 0;
 
   bool active() const { return !st.empty(); }
-  void Clear() { st.clear(); }
+  void Clear() { st.clear(); generation = 0; }
 
-  // yaw, b: the ideal alignment; raw: the stations SteamVR has now; found: those with an optical place now
-  void Begin(double yaw, V3 b, const std::map<std::string, V3> &raw, const std::map<std::string, V3> &found) {
+  void Begin(double yaw, V3 b, const std::map<std::string, V3> &raw, const LightMap &map) {
     st.clear();
+    generation = map.generation;
     for (const auto &kv : raw) {
       Station s;
       s.ideal = detail::RyV(yaw, kv.second) + b;
-      auto f = found.find(kv.first);
-      if (f != found.end()) { s.offset = s.ideal - f->second; s.anchored = true; }
       st[kv.first] = s;
     }
+    Update(map);
   }
 
-  // Anchor once, even when optical acquisition finishes after calibration.
-  // Missing estimates hold their last target. Output smoothing happens after
-  // the rigid fit so that changes in the raw SteamVR layout are eased too.
-  bool Update(const std::map<std::string, V3> &found) {
-    bool anchored = false;
-    for (auto &[key, s] : st) {
-      auto f = found.find(key);
-      if (f == found.end()) continue;
-      if (!s.anchored) {
-        s.offset = s.ideal - f->second;
-        s.anchored = anchored = true;
+  // All stations share one rigid fit. Check every assignment before moving any pin.
+  bool Update(const LightMap &map) {
+    bool changed = false;
+    if (generation != map.generation) {
+      generation = map.generation;
+      for (auto &[key,s] : st) if (s.light) {
+        s.recovering = true;
+        s.light = 0;
+        changed = true;
       }
-      s.ideal = f->second + s.offset;
     }
-    return anchored;
+    // After a pose break all IDs are new. A two-station fit may be mirrored;
+    // wait for a third correspondence if we had one before the break.
+    int pending = 0, matched = 0;
+    bool resumed = false, assignmentsChanged = false;
+    for (const auto &[key,s] : st) {
+      if (s.light) resumed = true;
+      V3 estimate;
+      const int id = map.MatchedStation(key, estimate);
+      if (s.light != id) assignmentsChanged = true;
+      if (s.recovering) {
+        ++pending;
+        if (id) ++matched;
+      }
+    }
+    if (!resumed && matched < std::min(3, pending)) return changed;
+    for (auto &[key, s] : st) {
+      V3 estimate;
+      int id = map.MatchedStation(key, estimate);
+      if (s.recovering) {
+        if (!id) continue;
+        s.ideal = estimate + s.offset;
+        s.light = id;
+        s.recovering = false;
+        changed = true;
+      } else if (assignmentsChanged) {
+        s.light = id;
+        if (id) s.offset = s.ideal - estimate;
+        changed = true;
+      } else if (id) s.ideal = estimate + s.offset;
+    }
+    return changed;
   }
 
   // The yaw and shift that put the raw places of the valid stations (at least two, SteamVR's now) on their ideal places
   bool Output(const std::map<std::string, V3> &raw, double &yaw, V3 &b, int *used = nullptr) const {
     std::vector<V3> p, q;
+    // Once the new space is in use, don't mix in an unrecovered fourth pin.
+    bool resumed = std::any_of(st.begin(), st.end(), [](const auto &kv) { return kv.second.light != 0; });
     for (const auto &kv : st) {
+      if (resumed && kv.second.recovering) continue;
       auto r = raw.find(kv.first);
       if (r != raw.end()) { p.push_back(r->second); q.push_back(kv.second.ideal); }
     }

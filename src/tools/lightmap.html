@@ -127,8 +127,9 @@ function lights() {
 }
 function stationState() {
   const pair=mappings[upper(mappings,'frame',index)-1];
-  const ref=manual[upper(manual,'t',frames[index]?.t)-1];
+  const ref=manual[upper(manual,'frame',index)-1];
   return {pair,estimated:$('stations').checked && pair ? pair.stations : [],
+    manualFit:$('manual').checked && ref?.fit,
     calibrated:$('manual').checked && ref ? ref.stations : []};
 }
 function fit() {
@@ -205,12 +206,12 @@ function hemisphere(l,q,seen) {
   }
 }
 function drawStations() {
-  const {pair,estimated,calibrated}=stationState();
+  const {pair,estimated,calibrated,manualFit}=stationState();
   const rows=[], cm=d=>(100*d).toFixed(1)+' cm';
   const short=s=>s.serial.slice(-4);
   if($('stations').checked) {
     if(estimated.length) {
-      rows.push(`${pair.ids.length}/${estimated.length} matched · score ${pair.score.toFixed(3)} · weighted RMS ${cm(pair.residual)} · ${time(frames[pair.fitFrame??pair.frame].t)}`);
+      rows.push(`${pair.ids.length}/${estimated.length} matched · score ${frames[index].score.toFixed(3)} · weighted RMS ${cm(pair.residual)} · ${time(frames[pair.fitFrame??pair.frame].t)}`);
       if(pair.fitFrame!==undefined) rows.push('Light ID updated · retaining previous fit');
       rows.push('Station        Source        Angle   Across    Depth'+(calibrated.length?'   Δ manual':'')+'  (cm)');
       const ends=pair.ids.slice(0,2).map(id=>estimated.find(s=>s.light===id));
@@ -247,7 +248,8 @@ function drawStations() {
     line([x-7,y],[x+7,y],'#77edbc',2); line([x,y-7],[x,y+7],'#77edbc',2);
     ctx.fillStyle='#77edbc'; ctx.fillText(short(m),x+12,y+16);
   }
-  if($('manual').checked && !calibrated.length) rows.push('No manual reference at this frame');
+  if(manualFit) rows.push(`Manual target ${(manualFit.yaw*180/Math.PI).toFixed(3)}° · ${fmt(manualFit.offset)} m`);
+  else if($('manual').checked) rows.push(calibrated.length?'Manual pins held · no rigid fit':'No manual calibration at this frame');
   $('match').hidden=!rows.length; $('match').textContent=rows.join('\n');
 }
 function draw() {

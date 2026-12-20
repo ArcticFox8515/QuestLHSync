@@ -115,10 +115,14 @@ reference frame and gravity readings from lighthouse devices.
   Start. Move them about the room, turning them, until the bar fills (300 poses that differ from each other by
   2 cm or 5°). The yaw and shift that keep the tracker closest to its place on the controller are then worked out
   (if the poses don't spread enough to pin the yaw, the 50 least useful are dropped and 50 more collected, for up to
-  5 minutes). Each station's manual position and offset from its optical estimate are saved by serial in the
-  headset's `state.json.manual.json`. If the estimate is missing, the first later match establishes the offset.
+  5 minutes). Each station's manual position and offset from the automatic station estimate are saved by serial in the
+  headset's `state.json.manual.json`. While all light assignments stay the same, manual positions follow the
+  fitted stations with fixed offsets. If any station gains, loses or switches lights, the driver preserves all
+  manual positions and recalculates every matched station's offset. This also applies on restart.
   With at least two calibrated stations present, their corrected positions determine the tracker transform.
-  Missing optical estimates hold their previous targets. Corrections of any size use the same exponential smoothing
+  Missing optical estimates hold their previous targets. When a headset pose break forces a full map rebuild,
+  the saved offsets follow the new station estimates. If at least three stations were matched before the break,
+  recovery waits for three matches to avoid accepting a mirrored pair. Corrections use the same exponential smoothing
   around the headset (about 95% in three seconds). **Clear pinned stations** removes the saved offsets and returns
   to optical alignment. **Force recalibrate** also clears the light map.
 
@@ -177,10 +181,16 @@ The dashed line joins the initial pair. The solver matches additional stations t
 rigid layout. Solid orange squares have a matched light; dashed squares are predictions. Orange arrows show
 the stations' forward directions. The panel shows each station's angle to the light's normal, distance across
 the light's axis and signed depth along its normal at the winning frame. Fitting and
-scoring treat 3 cm along the axis like 1 cm across it. **Manual** shows recorded calibration positions as green
-crosses and the full 3D distance (Δ) to each estimate. Manual calibration is used only for comparison.
-New lights must be at least 0.5 m from the headset. The station score discounts incomplete layouts and
-rejects matches whose station and light face opposite hemispheres.
+scoring treat 3 cm along the axis like 1 cm across it. **Manual** shows recomputed anchors as green crosses,
+their distance (Δ) to each estimate and the rigid target before smoothing. Like `--cal-results`, the viewer
+starts from any initial pins and uses each successful controller fit once. It follows fitted station positions and
+recalculates offsets on reassignment, ignoring the driver's subsequent per-station and transform diagnostics.
+New lights must be at least 0.5 m from the headset. Each matching pass rescores the saved station pose
+using current light positions, directions and confidence. Distinct reconstructed lights can compete even
+when close together. A 12 cm error across the light axis or 36 cm along it halves that station's support.
+The score discounts incomplete layouts and rejects matches whose station and light face opposite hemispheres.
+For established assignments (at least 50 hits each), a challenger with no additional matches still needs
+a 1% gain per centimetre of maximum station movement, capped at 10%.
 
 `python src/tools/recording.py SESSION.txt` summarises one; `--extract DIR` writes its calibration and saved files to
 `DIR`. To run it again through the driver's solver, and record that run to compare with:
@@ -193,7 +203,8 @@ out\qlhs_replay.exe SESSION.txt --calib replay\calibration.json --dir replay --p
 
 Replay restores the initial map and timing unless you pass `--cold`. Older recordings start with an empty light map.
 The discovery buffer of unassigned rays and the exact scheduling of camera packets can differ from the live session.
-Use `--cal` to repeat manual calibrations from recorded device poses.
+Use `--cal` to repeat manual calibrations from recorded device poses, or `--cal-results` to apply the recorded
+successful fits at their original times and test how the reconstructed lights affect tracking afterwards.
 
 `src/tools/viewer.html` opens in any browser (no server, nothing to install): load a recording, pick a
 headset-native device and a lighthouse device, and it draws their trajectories in 3D with a time slider and the

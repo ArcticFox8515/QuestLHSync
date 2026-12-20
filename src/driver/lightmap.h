@@ -68,10 +68,28 @@ class LightMap {
   std::vector<Light> lights;
   std::deque<Ray> recent;
   int nextId = 1;
+  unsigned generation = 0;  // changes only when the entire tracking space is rebuilt
   const Light *Find(int id) const {
     for (const auto &l : lights)
       if (l.id == id) return &l;
     return nullptr;
+  }
+  // Return the source identity and the fitted station position together.
+  // A projected station without an assigned source cannot anchor an offset.
+  int MatchedStation(const std::string &serial, V3 &position) const {
+    auto it = best.ids.find(serial);
+    auto station = best.layout.find(serial);
+    if (!best.score || it == best.ids.end() || station == best.layout.end() || !Find(it->second)) return 0;
+    position = best.pose.Apply(station->second.p);
+    return it->second;
+  }
+  void ResetTracking() {
+    // A new reconstruction must never reuse an existing manual anchor's ID.
+    int next = nextId;
+    unsigned nextGeneration = generation + 1;
+    *this = LightMap{};
+    nextId = next;
+    generation = nextGeneration;
   }
 
  private:
@@ -296,7 +314,7 @@ class LightMap {
 
  public:
   void Observe(const Exposure &e) {
-    if (frame && norm(e.head - head) > .5) *this = LightMap{};
+    if (frame && norm(e.head - head) > .5) ResetTracking();
     ++frame;
     head = e.head;
     if (e.time >= nextMerge) {
@@ -371,7 +389,6 @@ class LightMap {
       ++l.misses;
       if (e.time - l.last < 1) continue;
       l.absence += lost ? .1 : std::min(.04, (l.hits + 1.) / (l.hits + l.misses + 10.) / 20);
-      if (l.absence > 3) Remove(i);
     }
   }
 
@@ -385,7 +402,11 @@ class LightMap {
   static double Support(const Pose &pose, const Station &s, const Light &l) {
     double facing = dot(Ry(pose.yaw) * s.axis, l.normal), d = Distance(pose.Apply(s.p), l);
     if (facing <= 0 || d > Sq(.2)) return 0;
-    return std::sqrt(facing) * l.Quality() / (1 + d / Sq(.08));
+    // Half support at 12 cm across the axis or 36 cm along it.
+    return std::sqrt(facing) * l.Quality() / (1 + d / Sq(.12));
+  }
+  static double Score(double sum, size_t matched, size_t total) {
+    return sum / total * Sq(double(matched) / total);
   }
   struct Assignment {
     const Layout::value_type *station;
@@ -452,18 +473,8 @@ class LightMap {
           }
           sum += support;
         }
-        double score = sum / layout.size() * Sq(double(matches.size()) / layout.size());
+        double score = Score(sum, matches.size(), layout.size());
         if (score < .1 || score <= best.score) continue;
-        bool duplicate = false;
-        for (auto &m : matches) {
-          auto it = best.ids.find(m.station->first);
-          if (it == best.ids.end() || it->second == m.light->id) continue;
-          auto l = Find(it->second);
-          if (l && l->hits >= 50 && !l->distinct.count(m.light->id) && norm(l->p - m.light->p) < .15 &&
-              dot(l->normal, m.light->normal) > .8)
-            duplicate = true;
-        }
-        if (duplicate) continue;
         if (matches.size() <= best.ids.size() && std::all_of(best.ids.begin(), best.ids.end(), [&](auto &kv) {
               auto l = Find(kv.second);
               return l && l->hits >= 50;
@@ -478,12 +489,18 @@ class LightMap {
       }
   }
   bool Retain() {
+    if (best.ids.empty()) return false;
+    // Compare challengers with current evidence for the saved pose, including
+    // any transferred IDs. Rescoring alone does not move the layout.
+    double sum = 0;
     std::set<int> used;
     for (auto &[key, id] : best.ids) used.insert(id);
     for (auto &[key, id] : best.ids) {
       auto &s = best.layout.at(key);
       if (auto l = Find(id)) {
-        if (!Support(best.pose, s, *l)) return false;
+        // Retention depends on geometry even if confidence decays to numerical zero.
+        if (dot(Ry(best.pose.yaw) * s.axis, l->normal) <= 0 || Distance(best.pose.Apply(s.p), *l) > Sq(.2)) return false;
+        sum += Support(best.pose, s, *l);
         continue;
       }
       if (!retired.count(id)) return false;
@@ -499,11 +516,13 @@ class LightMap {
         }
       }
       if (!replacement) return false;
+      sum += value;
       if (best.a == id) best.a = replacement;
       if (best.b == id) best.b = replacement;
       id = replacement;
       used.insert(id);
     }
+    best.score = Score(sum, best.ids.size(), best.layout.size());
     return true;
   }
 

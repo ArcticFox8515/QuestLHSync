@@ -323,6 +323,7 @@ class Sync {
   // stations then stay where that puts them, and lighthouse devices get the transform they give. Worker thread, but
   // OnCalPose and CalWants: the pose hooks.
   void CalStart(int ref_dev, int tgt_dev);  // ref_dev: the headset-native device, tgt_dev: the lighthouse one
+  void CalApply(const manualcal::Fit &fit);  // accepted live fit or recorded result, worker thread
   void CalCancel();
   void CalClear();  // back to the optical alignment, the pinned places dropped
   bool CalWants(int dev) const { return dev == cal_ref_ || dev == cal_tgt_; }
@@ -461,6 +462,7 @@ class Sync {
   std::vector<manualcal::Sample> cal_samples_;
   std::string cal_msg_;
   manualcal::Lock cal_lock_;
+  std::string saved_manual_;
   bool cal_out_ok_ = false;
   X4 cal_target_{};
   double applied_t_ = 0, cal_trace_ = -1e18;
@@ -468,7 +470,6 @@ class Sync {
   void CalFinish(double now);
   void CalStep(const std::map<std::string, std::pair<V3, M3>> &raw, double now);
   void CalReset();
-  std::map<std::string, V3> FoundStations() const;
 
   void LoadState();
   // state.json lives in headsets/<model>-<serial hash>/ once the headset is known (before that, and for the tools,

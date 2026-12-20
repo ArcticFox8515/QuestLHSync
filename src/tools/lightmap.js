@@ -9,7 +9,8 @@ function reconstruct() {
   const cross = (a,b) => [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
   const deg = Math.PI/180, rayNoise=.25*deg;
   const frames=[], tracks=[], live=[], pool=[];
-  const layouts=[], references=[], calibrations=[], mappings=[];
+  const layouts=[], manual=[], calibrations=[], mappings=[];
+  let pins=[], calibrationIndex=0, lastLayout;
   let layoutIndex=-1, cursor=0, bestPair=null;
   const cameras=new Map(), pending=new Map(), poses=[];
   let rays=0, start, lastPose, seed=42, nextMerge=0;
@@ -127,7 +128,7 @@ function reconstruct() {
     return candidate;
   }
   function discover(r,headPosition) {
-    if(pool.length<5) return;
+    if(pool.length<5 || live.length>=128) return;
     let best=null, score=4, tried=0;
     const offset=random(pool.length);
     for(let i=0;i<pool.length && tried<12;i++) {
@@ -148,7 +149,7 @@ function reconstruct() {
       const s=result.samples.length/(1+result.rms);
       if(s>score) { best=result; score=s; }
     }
-    if(!best || live.length>=128) return;
+    if(!best) return;
     // One outlier plus five already explained rays can otherwise recreate a
     // discarded track immediately. Retain shared evidence for triangulation,
     // but require several independent sightings of the new source itself.
@@ -229,14 +230,14 @@ function reconstruct() {
   }
   function update(l,r) {
     l.hits++;
-    const recovered=l.absence>.05;
+    const recovered=l.absence>0;
     l.absence=0; l.last=r.t; l.lastFrame=r.frame;
     if(l.dirty && r.t-l.refit>.1) {
       const result=fit(l.samples,l.p);
       if(result) Object.assign(l,result);
       l.refit=r.t; l.dirty=false;
       save(l);
-    } else if(l.hits===1 || recovered) save(l);
+    } else if(l.hits===1 || recovered || l.dirty) save(l);
   }
 
   function local(pose,d) {
@@ -246,9 +247,9 @@ function reconstruct() {
     const c=Math.cos(yaw), s=Math.sin(yaw);
     return [c*p[0]+s*p[2],p[1],c*p[2]-s*p[0]];
   }
-  // 24 cm along the hemisphere axis costs as much as 8 cm across it.
+  // 36 cm along the hemisphere axis costs as much as 12 cm across it.
   // A weak depth term keeps parallel lines from sliding arbitrarily far.
-  const depthWeight=1/9, lateralScale=.08;
+  const depthWeight=1/9, lateralScale=.12;
   const quality=l=>l.confidence*Math.exp(-l.absence);
   function distance2(p,l) {
     const v=sub(p,l.p), depth=dot(v,l.normal);
@@ -300,6 +301,7 @@ function reconstruct() {
     }
     return true;
   }
+  const layoutScore=(sum,matched,total)=>sum/total*(matched/total)**2;
   function evaluatePair(a,b,stations) {
     const d=sub(b.p,a.p), h=Math.hypot(d[0],d[2]);
     if(h<.05) return;
@@ -336,16 +338,8 @@ function reconstruct() {
       }
       // Projections have no optical support. Discount incomplete layouts even
       // when their two seed lights happen to fit very well.
-      const score=sum/stations.length*(matches.length/stations.length)**2;
+      const score=layoutScore(sum,matches.length,stations.length);
       if(score<.1 || score<=(bestPair?.score??0)) continue;
-      // A second depth estimate for an established emitter isn't a reason to
-      // move the room. Keep its existing ID until its support actually fails.
-      if(bestPair && matches.some(({station,light})=>{
-        const id=bestPair.stations.find(s=>s.serial===station.serial)?.light;
-        if(id==null || light.id===id) return false;
-        const old=live.find(l=>l.id===id);
-        return old && old.hits>=50 && nearbyEmitter(old,light);
-      })) continue;
       const mapped=stations.map(st=>stationMatch(st.serial,place(pose,st),direction(pose,st),
         matches.find(m=>m.station===st)?.light));
       // Once acquired, a one-centimetre correction needs a 1% gain. Cap the
@@ -364,20 +358,18 @@ function reconstruct() {
     const angle=axis?Math.acos(Math.min(1,dot(axis,light.normal)))/deg:null;
     return {serial,p,axis,angle,light:light.id,depth,lateral:norm(add(v,light.normal,-depth))};
   }
-  function nearbyEmitter(a,b) {
-    return !a.distinct.has(b.id) && norm(sub(a.p,b.p))<.15 && dot(a.normal,b.normal)>.8;
-  }
-  // A track can expire or merge while the physical station stays put. If a
+  // Tracks can merge while the physical station stays put. If a
   // nearby track supports the saved pose, transfer the ID without moving it.
   function retainMapping(pair) {
     const used=new Set(pair.ids);
-    let changed=false;
+    let changed=false, sum=0;
     const stations=[];
     for(const s of pair.stations) {
       if(s.light===null) { stations.push(s); continue; }
       const old=live.find(l=>l.id===s.light);
       if(old) {
         if(distance2(s.p,old)>.2**2 || (s.axis && dot(s.axis,old.normal)<=0)) return null;
+        sum+=support(s.p,s.axis,old);
         stations.push(s); continue;
       }
       const last=tracks[s.light].findLast(sample=>sample.p);
@@ -388,13 +380,15 @@ function reconstruct() {
         if(score>best) { replacement=l; best=score; }
       }
       if(!replacement) return null;
+      sum+=best;
       changed=true;
       used.add(replacement.id);
       stations.push(stationMatch(s.serial,s.p,s.axis,replacement));
     }
-    if(!changed) return pair;
+    const score=layoutScore(sum,pair.ids.length,stations.length);
+    if(!changed) return score===pair.score?pair:{...pair,score};
     const ids=pair.ids.map(id=>stations[pair.stations.findIndex(s=>s.light===id)].light);
-    return {...pair,ids,stations,frame:frames.length,fitFrame:pair.fitFrame??pair.frame};
+    return {...pair,score,ids,stations,frame:frames.length,fitFrame:pair.fitFrame??pair.frame};
   }
   function mapStations(time) {
     const previous=bestPair;
@@ -426,16 +420,85 @@ function reconstruct() {
         evaluatePair(live[j-i*(i-1)/2],live[i],stations);
       }
     }
-    if(previous!==bestPair) {
+    // Score-only updates belong to the frame; keep one mapping per fit or ID change.
+    if(previous?.stations!==bestPair?.stations) {
       if(bestPair && !bestPair.layout) bestPair.layout=stations;
       mappings.push(bestPair??{frame:frames.length,stations:[]});
     }
   }
+  // manualcal::Lock::Output: fit the raw layout to the current manual anchors.
+  function manualFit(raw) {
+    const pairs=[];
+    const resumed=pins.some(pin=>pin.light!==null);
+    for(const pin of pins) {
+      if(resumed && pin.recovering) continue;
+      const station=raw.find(s=>s.serial===pin.serial);
+      if(station) pairs.push([station.p,pin.p]);
+    }
+    if(pairs.length<2) return null;
+    const center=i=>pairs.reduce((sum,pair)=>add(sum,pair[i],1/pairs.length),[0,0,0]);
+    const a=center(0), b=center(1);
+    let sn=0, cs=0;
+    for(const [p,q] of pairs) {
+      const x=sub(p,a), y=sub(q,b);
+      sn+=y[0]*x[2]-y[2]*x[0]; cs+=y[0]*x[0]+y[2]*x[2];
+    }
+    if(Math.hypot(sn,cs)<.01) return null;
+    const yaw=Math.atan2(sn,cs);
+    return {yaw,offset:sub(b,rotate(a,yaw))};
+  }
+  function updateManual(time,reset) {
+    const raw=layouts[layoutIndex]?.stations??initialStations;
+    let changed=(reset || !manual.length || lastLayout!==raw) && pins.length>0;
+    lastLayout=raw;
+    if(reset) for(const pin of pins) if(pin.light!==null) {
+      pin.light=null;
+      pin.recovering=true;
+    }
+    // Use each accepted controller fit once, like native --cal-results. The
+    // subsequent manual_cal_station and manual_cal_output are diagnostics only.
+    while(calibrationIndex<calibrations.length && calibrations[calibrationIndex].time<=time) {
+      const fit=calibrations[calibrationIndex++];
+      pins=fit.clear?[]:raw.map(s=>({serial:s.serial,p:place(fit,s),light:null}));
+      changed=true;
+    }
+    // A full tracking-space reset invalidates the positions, not the offsets.
+    // As in manualcal::Lock, avoid accepting a mirrored partial acquisition.
+    const estimated=pin=>bestPair?.stations.find(s=>s.serial===pin.serial);
+    // A change anywhere in the rigid fit invalidates every pin's offset.
+    const assignmentsChanged=pins.some(pin=>pin.light!==(estimated(pin)?.light??null));
+    const pending=pins.filter(pin=>pin.recovering);
+    const ready=!pending.length || pins.some(pin=>pin.light!==null) ||
+      pending.filter(pin=>estimated(pin)?.light!=null).length>=Math.min(3,pending.length);
+    if(ready) for(const pin of pins) {
+      const station=estimated(pin);
+      const id=station?.light??null;
+      if(pin.recovering) {
+        if(id===null) continue;
+        pin.p=add(station.p,pin.offset);
+        pin.light=id;
+        pin.recovering=false;
+        changed=true;
+      } else if(assignmentsChanged) {
+        pin.light=id;
+        if(id!==null) pin.offset=sub(pin.p,station.p);
+        changed=true;
+      } else if(id!==null) {
+        const target=add(station.p,pin.offset);
+        if(norm(sub(target,pin.p))>1e-12) { pin.p=target; changed=true; }
+      }
+    }
+    if(changed) manual.push({frame:frames.length,stations:pins.map(s=>({...s})),fit:manualFit(raw)});
+  }
   function process(f,pose) {
     const {cam,t,blobs}=f, hits=[], pairs=[];
-    if(lastPose && pose && norm(sub(head(pose),head(lastPose)))>.5) {
+    const reset=lastPose && pose && norm(sub(head(pose),head(lastPose)))>.5;
+    if(reset) {
       for(const l of live) tracks[l.id].push({frame:frames.length,confidence:0});
       live.length=pool.length=0;
+      seed=42; cursor=0; nextMerge=t;
+      if(bestPair) mappings.push({frame:frames.length,stations:[]});
+      bestPair=null;
     }
     if(pose) lastPose=pose;
     if(t>=nextMerge) { merge(); nextMerge=t+1; }
@@ -486,14 +549,12 @@ function reconstruct() {
       }
       l.misses++;
       if(t-l.last<1) continue;
-      const before=l.absence;
       l.absence+=lost ? .1 : Math.min(.04,(l.hits+1)/(l.hits+l.misses+10)/20);
-      if(l.absence>3) {
-        tracks[l.id].push({frame:frames.length,confidence:0}); live.splice(i,1);
-      } else if(Math.floor(before*10)!==Math.floor(l.absence*10)) save(l);
+      save(l);
     }
     mapStations(f.time);
-    frames.push({t,cam,seq:f.seq,pose,hits,blobs:blobs.length});
+    updateManual(f.time,reset);
+    frames.push({t,cam,seq:f.seq,pose,hits,blobs:blobs.length,score:bestPair?.score});
   }
 
   const head=m=>[m[3],m[7],m[11]];
@@ -507,7 +568,7 @@ function reconstruct() {
     return obj;
   }
   // A recording can start with an established map. Native IDs start at 1;
-  // reserve expired IDs too so the labels stay comparable to the recording.
+  // reserve previously allocated IDs so the labels stay comparable to the recording.
   const initialStations=[];
   function restore(s,time) {
     const v=fields(s), kind=s.split(' ',3)[2], id=+v.id-1;
@@ -535,8 +596,8 @@ function reconstruct() {
       bestPair={frame:0,score:+v.score,residual:Math.sqrt(squared/ids.length),ids,stations,layout:initialStations};
       mappings.push(bestPair);
     } else if(kind==='light_pin') {
-      if(references.at(-1)?.time!==time) references.push({time,stations:[]});
-      references.at(-1).stations.push({serial:v.serial,p:vec(v.ideal)});
+      const bound=v.ref?.trim()==='station' && v.anchored==='1' && +v.light>0;
+      pins.push({serial:v.serial,p:vec(v.ideal),offset:vec(v.offset),light:bound?+v.light-1:null,recovering:+v.recovering===1});
     } else {
       const l=live.at(-1);
       if(!l || l.id!==id) return;
@@ -571,18 +632,17 @@ function reconstruct() {
     const i=s.indexOf(' ');
     if(s.startsWith(' D light_',i) && !s.startsWith(' D light_raw ',i)) {
       restore(s,Number(s.slice(0,i))/1e9);
-    } else if(s.startsWith(' D raw_station ',i) || s.startsWith(' D light_raw ',i) || s.startsWith(' D manual_cal_station ',i)) {
+    } else if(s.startsWith(' D raw_station ',i) || s.startsWith(' D light_raw ',i)) {
       const time=Number(s.slice(0,i))/1e9, v=fields(s);
-      const raw=v.p!==undefined, list=raw?layouts:references;
-      if(list.at(-1)?.time!==time) list.push({time,stations:[]});
-      if(!raw && (v.present!=='1' || v.valid!=='1')) return;
-      const p=vec(raw?v.p:v.ideal);
-      const q=raw && v.q ? vec(v.q) : [];
+      if(layouts.at(-1)?.time!==time) layouts.push({time,stations:[]});
+      const p=vec(v.p), q=v.q ? vec(v.q) : [];
       const axis=q.length===4 && q.every(Number.isFinite) && Math.hypot(...q)>0 ? forward(q) : null;
-      if(p.length===3 && p.every(Number.isFinite)) list.at(-1).stations.push({serial:v.serial,p,axis});
+      if(p.length===3 && p.every(Number.isFinite)) layouts.at(-1).stations.push({serial:v.serial,p,axis});
     } else if(s.startsWith(' D manual_cal_result ',i)) {
       const v=fields(s);
-      if(v.ok==='1') calibrations.push({time:Number(s.slice(0,i))/1e9,yaw:+v.yaw_deg*deg,b:vec(v.b)});
+      if(v.ok==='1') calibrations.push({time:Number(s.slice(0,i))/1e9,yaw:+v.yaw_deg*deg,offset:vec(v.b)});
+    } else if(s.startsWith(' J event "manual calibration: cleared',i) || s.startsWith(' I recalibrate',i)) {
+      calibrations.push({time:Number(s.slice(0,i))/1e9,clear:true});
     } else if(s.startsWith(' P 0 ',i)) {
       const m=s.slice(i+5).trim().split(/ +/).map(Number);
       if(m.length===12 && m.every(Number.isFinite)) poses.push({t:Number(s.slice(0,i))/1e9,m});
@@ -599,7 +659,7 @@ function reconstruct() {
       f.left--;
       if(b.world==='1' && b.ray_valid==='1' && +b.speed_deg_s<=60) {
         const c=cameras.get(b.cam), focal=c ? Math.sqrt(c.f*c.fy) : 250;
-        const x=b.x10/10,y=b.y10/10;
+        const x=b.x10/10-.5,y=b.y10/10-.5;
         const edge=c ? Math.min(x,y,c.w-x,c.h-y) : Infinity;
         const margin=c ? Math.max(0,edge-6)/focal : 0;
         const o=vec(b.O), d=vec(b.D);
@@ -627,15 +687,6 @@ function reconstruct() {
       if(!frames.length || !rays || !lastPose) throw Error('Expected a QuestLHSync recording with frame, world-ray and headset pose records.');
       // Some recordings continue to receive camera packets after pose logging stops.
       while(!frames.at(-1).pose) frames.pop();
-      // Prefer the recorded per-station pins, including calibrations made before
-      // recording began. Older logs may only contain the successful raw-space fit.
-      if(!references.length) {
-        for(const {time,yaw,b} of calibrations) {
-          const layout=layouts.findLast(l=>l.time<=time);
-          if(layout) references.push({time,stations:layout.stations.map(({serial,p})=>({serial,p:add(rotate(p,yaw),b)}))});
-        }
-      }
-      const manual=references.map(({time,stations})=>({t:time-start,stations}));
       self.postMessage({frames,tracks,rays,mappings,manual});
     } catch(e) { self.postMessage({error:e.message}); }
   };
