@@ -16,30 +16,70 @@ static void Reconstruct() {
     map.Observe(e);
   }
   assert(map.lights.size() == 2 && !map.best.score);
+  // Both candidates have many hits, but neither spans five seconds yet.
+  const V3 head{.76, 0, 0};
+  auto sight = [&](double t, int count) {
+    LightMap::Exposure e{t, 0, head, M3{}, true};
+    for (auto &[key,s] : layout) {
+      if (!count--) break;
+      V3 d = s.p - head;
+      e.rays.push_back(std::make_shared<LightMap::Ray>(LightMap::Ray{head, d*(1/norm(d)), .008, .2, false}));
+    }
+    map.Observe(e);
+    map.Match(layout);
+  };
+  sight(4.999, 2);
+  assert(!map.best.score && !map.lights[0].Confirmed() && !map.lights[1].Confirmed());
+  sight(5, 1);
+  assert(!map.best.score && map.lights[0].Confirmed() != map.lights[1].Confirmed());
+  sight(5.5, 0);
+  assert(!map.best.score);
+  sight(6, 2);
   map.Match(layout);
   assert(map.best.ids.size() == 2 && norm(map.best.pose.offset) < 1e-6);
   const auto ids = map.best.ids;
   const auto id = ids.at("A");
   const auto p = map.Find(id)->p;
   const double quality = map.Find(id)->Quality();
-  const V3 head{.76, 0, 0};  // stay at the last observation point
+  const auto before = *map.Find(id);
   for (int i = 0; i < 500; ++i) {
-    map.Observe({2 + i * .05, 0, head, M3{}, true});
+    map.Observe({6.05 + i * .05, 0, head, M3{}, true});
     map.Match(layout);
   }
   assert(map.best.ids == ids && map.lights.size() == 2);
-  assert(map.Find(id)->absence > 3 && map.Find(id)->Quality() < quality * .05);
+  const auto faded = *map.Find(id);
+  assert(faded.misses == before.misses + 500 && faded.hitScore == before.hitScore);
+  assert(faded.Quality() < quality * .1);
   assert(norm(map.Find(id)->p - p) < 1e-9);
-  LightMap::Exposure seen{28, 0, head, M3{}, true};
+  LightMap::Exposure seen{32, 0, head, M3{}, true};
   V3 d = p - seen.head;
   seen.rays.push_back(std::make_shared<LightMap::Ray>(LightMap::Ray{seen.head, d * (1 / norm(d)), .008, .2, false}));
   map.Observe(seen);
   map.Match(layout);
-  assert(map.best.ids == ids && map.Find(id)->absence == 0 && map.Find(id)->Quality() > quality * .5);
+  assert(map.best.ids == ids && map.Find(id)->Quality() > faded.Quality());
+  assert(map.Find(id)->hits == faded.hits + 1 && map.Find(id)->misses == faded.misses);
+  assert(map.Find(id)->hitScore == faded.hitScore + map.Find(id)->confidence);
   // With one station facing away neither ordering is physically possible.
   layout["A"].axis = layout["A"].axis * -1;
   map.Match(layout);
   assert(!map.best.score);
+
+  // Walk enough new viewpoints to evict every original fit ray. Keep a
+  // separate sum of what each exposure actually contributed at the time.
+  const auto initial = *map.Find(id);
+  double sum = initial.hitScore;
+  for (int i = 1; i <= 150; ++i) {
+    LightMap::Exposure e{32 + .05*i, 0, head + V3{0, .04*i, 0}, M3{}, true};
+    V3 ray = p - e.head;
+    e.rays.push_back(std::make_shared<LightMap::Ray>(LightMap::Ray{e.head, ray*(1/norm(ray)), .008, .2, false}));
+    map.Observe(e);
+    const auto &l = *map.Find(id);
+    sum += l.confidence;
+    assert(l.hits == initial.hits+i && l.misses == initial.misses);
+    assert(l.Quality() == sum/(l.hits+l.misses));
+  }
+  assert(map.Find(id)->samples.size() == 128 && map.Find(id)->samples.front()->time > 32);
+  assert(map.Find(id)->first == 0 && map.Find(id)->Confirmed());
 }
 
 // qlhs-20261220-024506: use the recorded raw layout, initial reconstructed
@@ -200,12 +240,23 @@ static void StationScores() {
   const std::string tail=" radius=.01 sigma=.01 rms=.1 confidence=", hits=" hits=100 misses=0 last=100 refit=100 dirty=0";
   std::vector<std::string> pair={"D light_map count=2 next=4",
     "D light_raw serial=A p=-1,0,2 q=1,0,0,0", "D light_raw serial=B p=1,0,2 q=1,0,0,0",
-    "D light_source id=1 p=-1,0,2 normal=0,0,-1"+tail+"1 absence=2"+hits,
+    "D light_source id=1 p=-1,0,2 normal=0,0,-1"+tail+"1 absence=2 hits=100 misses=700 last=100 refit=100 dirty=0",
     "D light_ray id=1 t=100 o=0,0,0 d=-.4472135955,0,.894427191 radius=.01",
     "D light_source id=2 p=1,0,2 normal=0,0,-1"+tail+"1 absence=0"+hits,
     "D light_station serial=A id=1 p=-1,0,2 axis=0,0,-1", "D light_station serial=B id=2 p=1,0,2 axis=0,0,-1",
     "D light_fit score=1 a=1 b=2 yaw=0 offset=0,0,0"};
   const auto faded=MatchSnapshot("faded",pair);
+  // qlhs-20261220-200155 at 16:24: isolate the two lifetime detection
+  // rates on identical geometry. Legacy snapshots lack the hit score sum.
+  auto history=pair;
+  history[0]="D light_map count=3 next=15";
+  history[3]="D light_source id=14 p=-1,0,2 normal=0,0,-1"+tail+".7762 absence=0 hits=455 misses=13030 last=100 refit=100 dirty=0";
+  history[4]="D light_ray id=14 t=100 o=0,0,0 d=-.4472135955,0,.894427191 radius=.01";
+  history[6]="D light_station serial=A id=14 p=-1,0,2 axis=0,0,-1";
+  history[8]="D light_fit score=1 a=14 b=2 yaw=0 offset=0,0,0";
+  history.insert(history.begin()+6,"D light_source id=4 p=-1,0,2 normal=0,0,-1"+tail+".8796 absence=.51049 hits=5950 misses=15041 last=98 refit=98 dirty=0");
+  const auto established=MatchSnapshot("history",history);
+  assert(established.ids.at("A")==4 && std::abs(established.score-(1+.8796*5950/20991)*.5)<1e-9);
   // Already ahead of the stored score, even without rescoring. This tests
   // just the former veto on replacing a well-observed, nearby emitter.
   pair.front()="D light_map count=3 next=4";
@@ -240,12 +291,58 @@ static void StationScores() {
   const auto low=triple(false), high=triple(true);
   printf("retained %.6f, nearby #%d, 49/10/45 %.6f, 49/53/45 %.6f\n",faded.score,nearby.ids.at("A"),low.score,high.score);
   fflush(stdout);
-  assert(std::abs(faded.score-(1+std::exp(-2.))*.5)<1e-9);
+  assert(std::abs(faded.score-.5625)<1e-9);
   assert(better.ids.at("A")==3 && better.ids.at("B")==4 && std::abs(better.score-.8)<1e-9);
   assert(nearby.ids.at("A")==3 && nearby.ids.at("B")==2);
   assert(low.ids.at("14F7")==10 && high.ids.at("14F7")==53);
   for(const auto *m:{&low,&high}) assert(m->ids.at("F763")==49 && m->ids.at("6EA8")==45);
   assert(high.score>low.score && std::abs(low.score-.62608)<1e-4 && std::abs(high.score-.64202)<1e-4);
+}
+
+// qlhs-20261220-200155: the same serials returned in a different headset
+// space. Old absolute targets must never activate, even with all raw poses.
+static void ColdStart() {
+  SyncConfig cfg;
+  cfg.dir="build/tests/map/cold";
+  cfg.per_headset=true;
+  const auto dir=cfg.dir+"/headsets/Frame";
+  std::filesystem::create_directories(dir);
+  const auto path=dir+"/state.json.manual.json";
+  std::ofstream(path) << R"({"A":[-2,0.8,-0.2,0.03,0.01,0,1],"B":[2,0.8,0.1,0.03,0.01,0,1],
+                          "C":[-1,-1,1,0.03,0.01,0,1],"D":[42,42,42,0,0,0,0]})";
+  const std::map<std::string,std::pair<V3,M3>> raw{{"A",{{-1,0,2},{}}},{"B",{{1,0,2},{}}},{"C",{{0,1,2},{}}}};
+  auto log=[](auto){};
+  const std::string tail=" normal=0,0,-1 radius=.01 sigma=.01 rms=.1 confidence=1 absence=0 hits=100 misses=0 last=100 refit=100 dirty=0 first=90";
+  const std::string a="D light_source id=1 p=-1,0,2"+tail,b="D light_source id=2 p=1,0,2"+tail,c="D light_source id=3 p=0,1,2"+tail;
+  {
+    Sync sync(cfg,log);
+    sync.RestoreStart({"D light_map count=0 next=4"});
+    sync.SetHeadset("","Frame");
+    sync.SetStationsRaw(raw);
+    sync.Tick(100);
+    assert(sync.GetCal().total==3 && !sync.GetCal().active && !sync.GetCal().valid);
+    assert(sync.RestoreStart({a,b})==2);
+    sync.Tick(102);
+    assert(sync.Scene().best.ids.size()==2 && !sync.GetCal().active && !sync.GetCal().valid);
+    FILE *f=fopen("build/tests/map/cold.txt","w");
+    assert(f);
+    sync.SetRecord(f);
+    sync.Snapshot(102);
+    sync.SetRecord(nullptr);
+  }
+  // A restart during partial acquisition must not discard the saved offsets.
+  Sync again(cfg,log);
+  again.RestoreStart({"D light_map count=0 next=4",a,b,c});
+  again.SetHeadset("","Frame");
+  again.SetStationsRaw(raw);
+  auto x=again.Tick(103);
+  assert(again.GetCal().active && again.GetCal().valid==3);
+  assert(norm(x.t-V3{.03,.01,0})<1e-8);
+  again.CalClear();
+  Sync cleared(cfg,log);
+  cleared.SetHeadset("","Frame");
+  cleared.Tick(104);
+  assert(!cleared.GetCal().total);
 }
 
 int main() {
@@ -256,6 +353,7 @@ int main() {
   cfg.dir = "build/tests/map";
   std::filesystem::create_directories(cfg.dir);
   StationScores();
+  ColdStart();
   auto log = [](const std::string &) {};
   Sync sync(cfg, log);
   sync.ForceRecalibrate();
@@ -263,12 +361,12 @@ int main() {
   sync.SetStationsRaw(raw);
   std::vector<std::string> start{"D light_map count=2 next=4",
                                  "D light_source id=1 p=-1,0,2 normal=0,0,-1 radius=.02 sigma=.01 rms=.1 confidence=.9 "
-                                 "absence=0 hits=100 misses=1 last=99 refit=99 dirty=0",
+                                  "absence=0 hits=100 misses=1 last=99 refit=99 dirty=0 hit_score=80",
                                  "D light_ray id=1 t=99 o=0,0,0 d=-.4472135955,0,.894427191 radius=.01",
                                  "D light_view id=1 cam=2 bearing=0,0,1 offset=0,0,0 margin=.1",
                                  "D light_distinct id=1 other=3",
                                  "D light_source id=3 p=1,0,2 normal=0,0,-1 radius=.02 sigma=.01 rms=.1 confidence=.9 "
-                                 "absence=0 hits=100 misses=0 last=99 refit=99 dirty=0",
+                                  "absence=0 hits=100 misses=1 last=99 refit=99 dirty=0 hit_score=80",
                                  "D light_ray id=3 t=99 o=0,0,0 d=.4472135955,0,.894427191 radius=.01",
                                  "D light_pin serial=A ideal=-.9,0,2 offset=.1,0,0 anchored=1",
                                  "D light_pin serial=B ideal=1.1,0,2 offset=.1,0,0 anchored=1"};
@@ -309,6 +407,7 @@ int main() {
   replay.RestoreStart(records);
   const auto &m = replay.Scene();
   assert(m.lights.size() == 2 && m.nextId == 4 && m.best.ids.at("B") == 3);
+  assert(m.Find(1)->Quality() == 80./101);
   assert(m.Find(1)->samples.size() == 1 && m.Find(1)->views.count(2) && m.Find(1)->distinct.count(3));
   assert(std::abs(replay.Tick(100).t.x - .1) < 1e-9 && replay.GetCal().active);
   // The estimated transform shifts by a metre. No snap, even above the old jump threshold.

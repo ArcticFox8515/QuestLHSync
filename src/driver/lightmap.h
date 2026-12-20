@@ -42,12 +42,17 @@ class LightMap {
   };
   struct Light : Fit {
     int id = 0, hits = 0, misses = 0;
-    double last = 0, refit = 0, absence = 0;
+    double first = 0, last = 0, refit = 0, hitScore = 0;
+    // Only actual sightings advance the span, even after the first ray ages out.
+    bool Confirmed() const { return last - first >= 5; }
     bool dirty = false;
     uint64_t frame = 0;
     std::map<int, View> views;
     std::set<int> distinct;
-    double Quality() const { return confidence * std::exp(-absence); }
+    // Average over the light's lifetime in expected camera exposures. A hit
+    // contributes its fit confidence at that time; an expected miss adds zero.
+    // Replacing rays in Fit cannot remove or reweight previous observations.
+    double Quality() const { return hits ? hitScore / (double(hits) + misses) : confidence; }
   };
   struct Station {
     V3 p, axis;
@@ -254,6 +259,7 @@ class LightMap {
       l->refit = r->time;
     }
     candidate.id = nextId++;
+    candidate.first = candidate.samples.front()->time;  // Trim sorted the inliers
     candidate.refit = r->time;
     for (auto &q : taken) q->owner = candidate.id;
     lights.push_back(std::move(candidate));
@@ -301,8 +307,9 @@ class LightMap {
           if (q->owner == b.id) q->owner = a.id;
           if (q->separate.erase(b.id)) q->separate.insert(a.id);
         }
+        a.first = std::min(a.first, b.first);
         a.last = std::max(a.last, b.last);
-        a.absence = std::min(a.absence, b.absence);
+        a.hitScore += b.hitScore;
         a.hits += b.hits;
         a.misses += b.misses;
         a.views.insert(b.views.begin(), b.views.end());
@@ -325,14 +332,14 @@ class LightMap {
     std::set<int> hits;
     auto hit = [&](Light &l, const Sample &r) {
       ++l.hits;
-      l.last = e.time;
+      l.last = l.hits == 1 ? e.time : std::max(l.last, e.time);
       l.frame = frame;
-      l.absence = 0;
       if (l.dirty && e.time - l.refit > .1) {
         Estimate(l.samples, l.p, l);
         l.dirty = false;
         l.refit = e.time;
       }
+      l.hitScore += l.confidence;
       hits.insert(l.id);
       r->owner = l.id;
       l.views[e.cam] = {T(e.rotation) * r->d, T(e.rotation) * (r->o - head), r->margin};
@@ -387,8 +394,6 @@ class LightMap {
         if (dot(Unit(T(e.rotation) * (l.p - head) - v.offset), v.bearing) < std::cos(v.margin)) continue;
       }
       ++l.misses;
-      if (e.time - l.last < 1) continue;
-      l.absence += lost ? .1 : std::min(.04, (l.hits + 1.) / (l.hits + l.misses + 10.) / 20);
     }
   }
 
@@ -454,7 +459,7 @@ class LightMap {
         for (auto &st : layout)
           if (&st != &s && &st != &t)
             for (auto &l : lights)
-              if (&l != &a && &l != &b) {
+              if (l.Confirmed() && &l != &a && &l != &b) {
                 double score = Support(pose, st.second, l);
                 if (score >= .08) options.push_back({&st, &l, score});
               }
@@ -498,6 +503,7 @@ class LightMap {
     for (auto &[key, id] : best.ids) {
       auto &s = best.layout.at(key);
       if (auto l = Find(id)) {
+        if (!l->Confirmed()) return false;
         // Retention depends on geometry even if confidence decays to numerical zero.
         if (dot(Ry(best.pose.yaw) * s.axis, l->normal) <= 0 || Distance(best.pose.Apply(s.p), *l) > Sq(.2)) return false;
         sum += Support(best.pose, s, *l);
@@ -508,7 +514,7 @@ class LightMap {
       double value = .08;
       int replacement = 0;
       for (auto &l : lights) {
-        if (used.count(l.id) || norm(l.p - last.p) > .15 || dot(l.normal, last.axis) < .8) continue;
+        if (!l.Confirmed() || used.count(l.id) || norm(l.p - last.p) > .15 || dot(l.normal, last.axis) < .8) continue;
         double score = Support(best.pose, s, l);
         if (score > value) {
           value = score;
@@ -535,15 +541,20 @@ class LightMap {
                        }))) {
       auto a = Find(best.a), b = Find(best.b);
       best = {};
-      if (a && b) Evaluate(layout, *a, *b);
+      if (a && b && a->Confirmed() && b->Confirmed()) Evaluate(layout, *a, *b);
     }
     if (!Retain()) best = {};
     retired.clear();
-    int n = (int)lights.size(), count = n * (n - 1) / 2;
     if (layout.size() < 2) return;
+    // Discovery and snapshot restore cap the map at 128 tracks. Don't spend
+    // any of the four pair evaluations on provisional tracks.
+    const Light *confirmed[128];
+    int n = 0;
+    for (auto &l : lights) if (l.Confirmed()) confirmed[n++] = &l;
+    int count = n * (n - 1) / 2;
     for (int k = 0; k < std::min(count, 4); ++k) {
       int j = cursor++ % count, i = int((1 + std::sqrt(1 + 8. * j)) / 2);
-      Evaluate(layout, lights[j - i * (i - 1) / 2], lights[i]);
+      Evaluate(layout, *confirmed[j - i * (i - 1) / 2], *confirmed[i]);
     }
   }
 };

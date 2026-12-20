@@ -183,6 +183,7 @@ struct Station {
   V3 ideal, offset;  // manual position and fixed correction in headset coordinates
   int light = 0;  // only meaningful within this reconstruction session
   bool recovering = false;  // offset is valid, but the old headset coordinates aren't
+  bool hasTarget = true;  // a cold start has no in-session target to hold during recovery
 };
 
 class Lock {
@@ -236,6 +237,7 @@ class Lock {
       if (s.recovering) {
         if (!id) continue;
         s.ideal = estimate + s.offset;
+        s.hasTarget = true;
         s.light = id;
         s.recovering = false;
         changed = true;
@@ -254,7 +256,7 @@ class Lock {
     // Once the new space is in use, don't mix in an unrecovered fourth pin.
     bool resumed = std::any_of(st.begin(), st.end(), [](const auto &kv) { return kv.second.light != 0; });
     for (const auto &kv : st) {
-      if (resumed && kv.second.recovering) continue;
+      if (!kv.second.hasTarget || (resumed && kv.second.recovering)) continue;
       auto r = raw.find(kv.first);
       if (r != raw.end()) { p.push_back(r->second); q.push_back(kv.second.ideal); }
     }

@@ -161,7 +161,8 @@ function reconstruct() {
     if(novel<4) return;
     best=splitSupport(best,r,headPosition);
     if(!best) return;
-    const light={...best,id:tracks.length,hits:0,misses:0,absence:0,refit:r.t,views:new Map(),distinct:new Set()};
+    const light={...best,id:tracks.length,first:best.samples[0].time,last:r.time,
+      hits:0,misses:0,hitScore:0,refit:r.t,views:new Map(),distinct:new Set()};
     tracks.push([]);
     live.push(light);
     return light;
@@ -169,9 +170,11 @@ function reconstruct() {
 
   // Store only changes. A frame index, not a fitted track's first observation,
   // determines when the user can first see that track while scrubbing.
+  const confirmed=l=>l.last-l.first>=5;
   function save(l) {
+    if(!confirmed(l)) return;
     tracks[l.id].push({frame:frames.length,p:l.p,normal:l.normal,radius:l.radius,
-      sigma:l.sigma,rms:l.rms,count:l.samples.length,confidence:l.confidence*Math.exp(-l.absence)});
+      sigma:l.sigma,rms:l.rms,count:l.samples.length,confidence:quality(l)});
   }
   // A short initial baseline can produce two depths for a single light. Only
   // combine tracks when a common fit explains both sets of bearings and a
@@ -197,7 +200,7 @@ function reconstruct() {
         if(q.separate?.includes(b.id)) q.separate.push(a.id);
       }
       a.samples=a.samples.sort((x,y)=>x.t-y.t).slice(-128);
-      a.last=Math.max(a.last,b.last); a.absence=Math.min(a.absence,b.absence);
+      a.first=Math.min(a.first,b.first); a.last=Math.max(a.last,b.last); a.hitScore+=b.hitScore;
       a.hits+=b.hits; a.misses+=b.misses;
       for(const [cam,v] of b.views) if(!a.views.has(cam)) a.views.set(cam,v);
       for(const l of live) if(l.distinct.delete(b.id)) { l.distinct.add(a.id); a.distinct.add(l.id); }
@@ -230,14 +233,14 @@ function reconstruct() {
   }
   function update(l,r) {
     l.hits++;
-    const recovered=l.absence>0;
-    l.absence=0; l.last=r.t; l.lastFrame=r.frame;
+    l.last=Math.max(l.last,r.time); l.lastFrame=r.frame;
     if(l.dirty && r.t-l.refit>.1) {
       const result=fit(l.samples,l.p);
       if(result) Object.assign(l,result);
       l.refit=r.t; l.dirty=false;
-      save(l);
-    } else if(l.hits===1 || recovered || l.dirty) save(l);
+    }
+    l.hitScore+=l.confidence;
+    save(l);
   }
 
   function local(pose,d) {
@@ -250,7 +253,7 @@ function reconstruct() {
   // 36 cm along the hemisphere axis costs as much as 12 cm across it.
   // A weak depth term keeps parallel lines from sliding arbitrarily far.
   const depthWeight=1/9, lateralScale=.12;
-  const quality=l=>l.confidence*Math.exp(-l.absence);
+  const quality=l=>l.hits ? l.hitScore/(l.hits+l.misses) : l.confidence;
   function distance2(p,l) {
     const v=sub(p,l.p), depth=dot(v,l.normal);
     return dot(v,v)-(1-depthWeight)*depth*depth;
@@ -320,7 +323,7 @@ function reconstruct() {
         if(station===s || station===t) continue;
         const p=place(pose,station), axis=direction(pose,station);
         for(const light of live) {
-          if(light===a || light===b || distance2(p,light)>.2**2) continue;
+          if(!confirmed(light) || light===a || light===b || distance2(p,light)>.2**2) continue;
           const score=support(p,axis,light);
           if(score>=.08) options.push({station,light,score});
         }
@@ -368,6 +371,7 @@ function reconstruct() {
       if(s.light===null) { stations.push(s); continue; }
       const old=live.find(l=>l.id===s.light);
       if(old) {
+        if(!confirmed(old)) return null;
         if(distance2(s.p,old)>.2**2 || (s.axis && dot(s.axis,old.normal)<=0)) return null;
         sum+=support(s.p,s.axis,old);
         stations.push(s); continue;
@@ -375,7 +379,7 @@ function reconstruct() {
       const last=tracks[s.light].findLast(sample=>sample.p);
       let replacement, best=.08;
       for(const l of live) {
-        if(used.has(l.id) || norm(sub(l.p,last.p))>.15 || dot(l.normal,last.normal)<.8) continue;
+        if(!confirmed(l) || used.has(l.id) || norm(sub(l.p,last.p))>.15 || dot(l.normal,last.normal)<.8) continue;
         const score=support(s.p,s.axis,l);
         if(score>best) { replacement=l; best=score; }
       }
@@ -408,16 +412,16 @@ function reconstruct() {
     // rather than publishing whichever pair the sampling cursor happens upon.
     if(!bestPair && previous && stations?.length>=2) {
       const [a,b]=previous.ids.slice(0,2).map(id=>live.find(l=>l.id===id));
-      if(a && b) evaluatePair(a,b,stations);
+      if(a && b && confirmed(a) && confirmed(b)) evaluatePair(a,b,stations);
     }
     if(bestPair) bestPair=retainMapping(bestPair);
-    const n=live.length, count=n*(n-1)/2;
+    const eligible=live.filter(confirmed), n=eligible.length, count=n*(n-1)/2;
     if(stations?.length>=2 && count) {
       // Enumerate the lower triangle in a cycle. No random draws from the
       // discovery generator, so station data cannot change the light map.
       for(let k=0;k<Math.min(count,4);k++) {
         const j=cursor++%count, i=Math.floor((1+Math.sqrt(1+8*j))/2);
-        evaluatePair(live[j-i*(i-1)/2],live[i],stations);
+        evaluatePair(eligible[j-i*(i-1)/2],eligible[i],stations);
       }
     }
     // Score-only updates belong to the frame; keep one mapping per fit or ID change.
@@ -431,7 +435,7 @@ function reconstruct() {
     const pairs=[];
     const resumed=pins.some(pin=>pin.light!==null);
     for(const pin of pins) {
-      if(resumed && pin.recovering) continue;
+      if(pin.hasTarget===false || (resumed && pin.recovering)) continue;
       const station=raw.find(s=>s.serial===pin.serial);
       if(station) pairs.push([station.p,pin.p]);
     }
@@ -476,6 +480,7 @@ function reconstruct() {
       if(pin.recovering) {
         if(id===null) continue;
         pin.p=add(station.p,pin.offset);
+        pin.hasTarget=true;
         pin.light=id;
         pin.recovering=false;
         changed=true;
@@ -488,7 +493,7 @@ function reconstruct() {
         if(norm(sub(target,pin.p))>1e-12) { pin.p=target; changed=true; }
       }
     }
-    if(changed) manual.push({frame:frames.length,stations:pins.map(s=>({...s})),fit:manualFit(raw)});
+    if(changed) manual.push({frame:frames.length,stations:pins.filter(s=>s.hasTarget!==false).map(s=>({...s})),fit:manualFit(raw)});
   }
   function process(f,pose) {
     const {cam,t,blobs}=f, hits=[], pairs=[];
@@ -548,8 +553,6 @@ function reconstruct() {
         if(dot(d,v.bearing)<Math.cos(v.margin)) continue;
       }
       l.misses++;
-      if(t-l.last<1) continue;
-      l.absence+=lost ? .1 : Math.min(.04,(l.hits+1)/(l.hits+l.misses+10)/20);
       save(l);
     }
     mapStations(f.time);
@@ -576,8 +579,8 @@ function reconstruct() {
       if(+v.next>0 && +v.next<10000000) tracks.length=+v.next-1;
     } else if(kind==='light_source' && id>=0 && id<tracks.length) {
       const l={id,p:vec(v.p),normal:vec(v.normal),radius:+v.radius,sigma:+v.sigma,rms:+v.rms,
-        confidence:+v.confidence,absence:+v.absence,hits:+v.hits,misses:+v.misses,
-        last:+v.last-time,refit:+v.refit-time,dirty:v.dirty==='1',samples:[],views:new Map(),distinct:new Set()};
+        confidence:+v.confidence,hitScore:Number(v.hit_score??(+v.confidence*v.hits)),hits:+v.hits,misses:+v.misses,
+        first:Number(v.first??(+v.last-5)),last:+v.last,refit:+v.refit-time,dirty:v.dirty==='1',samples:[],views:new Map(),distinct:new Set()};
       tracks[id]=[]; live.push(l); save(l);
     } else if(kind==='light_station') {
       initialStations.push({serial:v.serial,p:vec(v.p),axis:vec(v.axis),id});
@@ -597,13 +600,14 @@ function reconstruct() {
       mappings.push(bestPair);
     } else if(kind==='light_pin') {
       const bound=v.ref?.trim()==='station' && v.anchored==='1' && +v.light>0;
-      pins.push({serial:v.serial,p:vec(v.ideal),offset:vec(v.offset),light:bound?+v.light-1:null,recovering:+v.recovering===1});
+      pins.push({serial:v.serial,p:vec(v.ideal),offset:vec(v.offset),light:bound?+v.light-1:null,
+        recovering:+v.recovering===1,hasTarget:+v.has_target!==0});
     } else {
       const l=live.at(-1);
       if(!l || l.id!==id) return;
       if(kind==='light_ray') {
-        l.samples.push({t:+v.t-time,o:vec(v.o),d:vec(v.d),radius:+v.radius,frame:-1,winner:id});
-        tracks[id][0].count=l.samples.length;
+        l.samples.push({time:+v.t,t:+v.t-time,o:vec(v.o),d:vec(v.d),radius:+v.radius,frame:-1,winner:id});
+        if(tracks[id].length) tracks[id][0].count=l.samples.length;
         rays++;
       } else if(kind==='light_distinct') l.distinct.add(+v.other-1);
       else if(kind==='light_view') l.views.set(+v.cam,{bearing:vec(v.bearing),offset:vec(v.offset),margin:+v.margin});
@@ -624,7 +628,7 @@ function reconstruct() {
       if(!Number.isFinite(f.time)) continue;
       start??=f.time;
       f.t=Math.max(frames.at(-1)?.t||0,f.time-start);
-      for(const r of f.blobs) { r.t=f.t; r.frame=frames.length; }
+      for(const r of f.blobs) { r.time=f.time; r.t=f.t; r.frame=frames.length; }
       process(f,nearest && Math.abs(nearest.t-f.time)<.1 ? nearest.m : null);
     }
   }
@@ -681,7 +685,7 @@ function reconstruct() {
         const lines=(tail+decoder.decode(chunk,{stream:true})).split('\n');
         tail=lines.pop();
         for(const s of lines) line(s);
-        self.postMessage({progress:Math.min(1,(pos+size)/file.size),frames:frames.length,lights:live.length});
+        self.postMessage({progress:Math.min(1,(pos+size)/file.size),frames:frames.length,lights:live.filter(confirmed).length});
       }
       line(tail+decoder.decode()); drain(true);
       if(!frames.length || !rays || !lastPose) throw Error('Expected a QuestLHSync recording with frame, world-ray and headset pose records.');

@@ -1198,9 +1198,10 @@ void Sync::LoadState() {
   if (ReadFile(state_path_ + ".manual.json", text) && JParse(text, d)) {
     for (auto &[key, row] : d.o) {
       auto v = row.nums();
-      if (v.size() == 7 && std::all_of(v.begin(), v.end(), [](double x) { return std::isfinite(x); }))
-        // Cold starts have a new light map. Bind its first match to the saved target.
-        cal_lock_.st[key] = {{v[0], v[1], v[2]}, {v[3], v[4], v[5]}};
+      // The last field marks a usable station-relative offset. An unbound
+      // pin only has coordinates in the previous session's tracking space.
+      if (v.size() == 7 && v[6] == 1 && std::all_of(v.begin(), v.end(), [](double x) { return std::isfinite(x); }))
+        cal_lock_.st[key] = {{}, {v[3], v[4], v[5]}, 0, true, false};
     }
   }
   d = JVal{};
@@ -1227,7 +1228,7 @@ void Sync::SaveManual() {
     if (text.size() > 1) text += ",";
     text += "\n  " + JsonString(key) +
             Fmt(": [%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,%d]", s.ideal.x, s.ideal.y, s.ideal.z, s.offset.x, s.offset.y, s.offset.z,
-                s.light != 0);
+                s.light != 0 || s.recovering);
   }
   if (text == saved_manual_) return;
   if (WriteFileAtomic(state_path_ + ".manual.json", text + "\n}\n")) saved_manual_ = text;
@@ -1541,9 +1542,9 @@ void Sync::SnapshotLights(double now) {
   for (const auto &l : map_.lights) {
     Rec(now,
         "D light_source id=%d p=%.12g,%.12g,%.12g normal=%.12g,%.12g,%.12g radius=%.12g sigma=%.12g rms=%.12g "
-        "confidence=%.12g absence=%.12g hits=%d misses=%d last=%.9f refit=%.9f dirty=%d",
-        l.id, l.p.x, l.p.y, l.p.z, l.normal.x, l.normal.y, l.normal.z, l.radius, l.sigma, l.rms, l.confidence, l.absence,
-        l.hits, l.misses, l.last, l.refit, l.dirty);
+        "confidence=%.12g absence=0 hits=%d misses=%d last=%.9f refit=%.9f dirty=%d hit_score=%.17g first=%.9f",
+        l.id, l.p.x, l.p.y, l.p.z, l.normal.x, l.normal.y, l.normal.z, l.radius, l.sigma, l.rms, l.confidence,
+        l.hits, l.misses, l.last, l.refit, l.dirty, l.hitScore, l.first);
     for (auto &r : l.samples)
       Rec(now, "D light_ray id=%d t=%.9f o=%.12g,%.12g,%.12g d=%.12g,%.12g,%.12g radius=%.12g", l.id, r->time, r->o.x,
           r->o.y, r->o.z, r->d.x, r->d.y, r->d.z, r->radius);
@@ -1561,8 +1562,8 @@ void Sync::SnapshotLights(double now) {
     Rec(now, "D light_fit score=%.12g a=%d b=%d yaw=%.12g offset=%.12g,%.12g,%.12g", m.score, m.a, m.b, m.pose.yaw,
         m.pose.offset.x, m.pose.offset.y, m.pose.offset.z);
   for (auto &[key, s] : cal_lock_.st)
-    Rec(now, "D light_pin serial=%s ideal=%.12g,%.12g,%.12g offset=%.12g,%.12g,%.12g anchored=%d light=%d ref=station recovering=%d", key.c_str(), s.ideal.x,
-        s.ideal.y, s.ideal.z, s.offset.x, s.offset.y, s.offset.z, s.light != 0, s.light, s.recovering);
+    Rec(now, "D light_pin serial=%s ideal=%.12g,%.12g,%.12g offset=%.12g,%.12g,%.12g anchored=%d light=%d ref=station recovering=%d has_target=%d", key.c_str(), s.ideal.x,
+        s.ideal.y, s.ideal.z, s.offset.x, s.offset.y, s.offset.z, s.light != 0, s.light, s.recovering, s.hasTarget);
 }
 
 bool Sync::RestoreLight(const std::string &r) {
@@ -1595,7 +1596,8 @@ bool Sync::RestoreLight(const std::string &r) {
              &flag, &id) >= 8) {
     // Older snapshots may use a light-relative offset. Keep the manual target
     // and establish a station-relative correction on the first match.
-    cal_lock_.st[key] = {p, n, flag && strstr(s, " ref=station") && map_.Find(id) ? id : 0, strstr(s, " recovering=1") != nullptr};
+    cal_lock_.st[key] = {p, n, flag && strstr(s, " ref=station") && map_.Find(id) ? id : 0,
+                         strstr(s, " recovering=1") != nullptr, !strstr(s, " has_target=0")};
     return true;
   }
   double score;
@@ -1608,12 +1610,17 @@ bool Sync::RestoreLight(const std::string &r) {
   }
   LightMap::Light l;
   if (sscanf(s,
-             "source id=%d p=%lf,%lf,%lf normal=%lf,%lf,%lf radius=%lf sigma=%lf rms=%lf confidence=%lf absence=%lf hits=%d "
+             "source id=%d p=%lf,%lf,%lf normal=%lf,%lf,%lf radius=%lf sigma=%lf rms=%lf confidence=%lf absence=%*lf hits=%d "
              "misses=%d last=%lf refit=%lf dirty=%d",
              &l.id, &l.p.x, &l.p.y, &l.p.z, &l.normal.x, &l.normal.y, &l.normal.z, &l.radius, &l.sigma, &l.rms,
-             &l.confidence, &l.absence, &l.hits, &l.misses, &l.last, &l.refit, &flag) == 17 &&
+             &l.confidence, &l.hits, &l.misses, &l.last, &l.refit, &flag) == 16 &&
       l.id > 0 && l.id < map_.nextId && map_.lights.size() < 128) {
     l.dirty = flag != 0;
+    // Older snapshots have counts but only the most recent fit confidence.
+    l.hitScore = l.confidence * l.hits;
+    if (auto field = strstr(s, " hit_score=")) sscanf(field, " hit_score=%lf", &l.hitScore);
+    l.first = l.last - 5;  // legacy snapshots contain already published lights
+    if (auto field = strstr(s, " first=")) sscanf(field, " first=%lf", &l.first);
     map_.lights.push_back(std::move(l));
     return true;
   }
@@ -2120,9 +2127,9 @@ void Sync::CalStep(const std::map<std::string, std::pair<V3, M3>> &raw, double n
     V3 p{NAN, NAN, NAN};
     int light = map_.MatchedStation(kv.first, p);
     Rec(now,
-        "D manual_cal_station serial=%s present=%d valid=1 found=%d found_p=%.9f,%.9f,%.9f ideal=%.9f,%.9f,%.9f "
+        "D manual_cal_station serial=%s present=%d valid=%d found=%d found_p=%.9f,%.9f,%.9f ideal=%.9f,%.9f,%.9f "
         "offset=%.9f,%.9f,%.9f anchored=%d light=%d",
-        kv.first.c_str(), r.count(kv.first) != 0, light != 0, p.x, p.y, p.z, s.ideal.x, s.ideal.y, s.ideal.z,
+        kv.first.c_str(), r.count(kv.first) != 0, s.hasTarget, light != 0, p.x, p.y, p.z, s.ideal.x, s.ideal.y, s.ideal.z,
         s.offset.x, s.offset.y, s.offset.z, s.light != 0, s.light);
   }
   Rec(now, "D manual_cal_output active=%d stations=%d yaw_deg=%.6f b=%.6f,%.6f,%.6f", ok, used, yaw * kDeg, b.x, b.y, b.z);
@@ -2138,7 +2145,7 @@ Sync::CalStatus Sync::GetCal() {
   s.active = cal_out_ok_;
   s.total = (int)cal_lock_.st.size();
   std::lock_guard<std::mutex> g(raw_m_);
-  for (const auto &kv : cal_lock_.st) s.valid += raw_.count(kv.first) != 0;
+  for (const auto &kv : cal_lock_.st) s.valid += kv.second.hasTarget && raw_.count(kv.first) != 0;
   s.msg = cal_msg_;
   return s;
 }

@@ -720,13 +720,14 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     }
     const auto &map = g_sync->Scene();
     for (auto &l : map.lights) {
+      if (!l.Confirmed()) continue;
       if (scene.lights >= 128) break;
       scene.light[scene.lights++] = {point(l.p), point(l.normal), l.radius, l.Quality()};
     }
     for (auto &ray : map.recent) {
       if (now - ray.time > .35 || scene.rays >= 64) continue;
       auto l = map.Find(ray.owner);
-      scene.ray[scene.rays++] = {point(ray.o), point(ray.o + ray.d * (l ? norm(l->p - ray.o) : 3.))};
+      scene.ray[scene.rays++] = {point(ray.o), point(ray.o + ray.d * (l && l->Confirmed() ? norm(l->p - ray.o) : 3.))};
     }
     auto &m = map.best;
     for (auto &[key, s] : m.layout) {

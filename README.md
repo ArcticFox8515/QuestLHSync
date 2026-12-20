@@ -118,7 +118,10 @@ reference frame and gravity readings from lighthouse devices.
   5 minutes). Each station's manual position and offset from the automatic station estimate are saved by serial in the
   headset's `state.json.manual.json`. While all light assignments stay the same, manual positions follow the
   fitted stations with fixed offsets. If any station gains, loses or switches lights, the driver preserves all
-  manual positions and recalculates every matched station's offset. This also applies on restart.
+  manual positions and recalculates every matched station's offset within that tracking space.
+  On restart, the driver restores only previously anchored offsets. Manual calibration stays inactive until
+  the new light map matches two saved stations (three if at least three were anchored). Each recovered
+  target is the current fitted station position plus its saved offset.
   With at least two calibrated stations present, their corrected positions determine the tracker transform.
   Missing optical estimates hold their previous targets. When a headset pose break forces a full map rebuild,
   the saved offsets follow the new station estimates. If at least three stations were matched before the break,
@@ -175,6 +178,12 @@ Open [lightmap.html](src/tools/lightmap.html) locally with `lightmap.js` beside 
 page to reconstruct lights from its `D observation` world rays and `P` headset poses. The viewer opens at the last
 frame with a pose. Scrub or press Play to watch the map develop. Click a light to inspect its fit; brightness shows
 confidence, and blue lines mark sightings in the latest frame from each camera. The floor is an adjustable estimate.
+The driver and viewer track candidates privately until matching blobs span at least five seconds. Only then
+does a light appear and become eligible for station matching. A gap without another sighting cannot confirm it.
+Light confidence averages the fit confidence at each hit over all hits and expected misses since discovery.
+Each expected miss contributes zero. Frames without a hit or evidence of visibility are skipped. Replacing old
+rays in the geometry fit keeps this history intact. For older recordings without a cumulative score, replay
+estimates the initial sum from the snapshot's fit confidence and hit count.
 
 The **Stations** overlay tests up to four light pairs per camera frame against SteamVR's raw station layout.
 The dashed line joins the initial pair. The solver matches additional stations to nearby lights and refits the

@@ -23,7 +23,10 @@ async function run() {
   const better=await match('better');
   const low=await match('fit10'), high=await match('fit53');
   console.log('retained',faded.score,'nearby',nearby.ids.A,'49/10/45',low.score,'49/53/45',high.score);
-  assert(Math.abs(faded.score-(1+Math.exp(-2))*.5)<1e-9);
+  assert(Math.abs(faded.score-.5625)<1e-9);
+  const history=await match('history');
+  assert.equal(history.ids.A,4);
+  assert(Math.abs(history.score-(1+.8796*5950/20991)*.5)<1e-9);
   assert.deepEqual(better.ids,{A:3,B:4});
   assert(Math.abs(better.score-.8)<1e-9);
   assert.deepEqual(nearby.ids,{A:3,B:2});
@@ -32,6 +35,31 @@ async function run() {
   assert(high.score>low.score && Math.abs(low.score-.62608)<1e-4 && Math.abs(high.score-.64202)<1e-4);
   vm.runInNewContext(worker+'\nreconstruct();',{self,TextDecoder});
   const frame=(seq,t)=>`${t}000000 P 0 1 0 0 0 0 1 0 0 0 0 1 0\n${t}000000 D frame cam=2 seq=${seq} pose_t=${t/1000} blobs=0\n`;
+  // Restore an unpublished candidate. Silence past the threshold cannot
+  // promote it; the next matching blob at exactly five seconds can.
+  const pending=fs.readFileSync('build/tests/map/faded.txt','utf8')
+    .replace('dirty=0','dirty=0 first=96').replace(/^.* D light_(station|fit) .*$/gm,'');
+  const hit=(seq,t)=>frame(seq,t).replace('blobs=0','blobs=1')+
+    `${t}000000 D observation cam=2 seq=${seq} world=1 ray_valid=1 speed_deg_s=0 x10=100 y10=100 npx=4 O=0,0,0 D=-.4472135955,0,.894427191\n`;
+  await self.onmessage({data:new Blob([pending+hit(2,100999)+frame(3,101000)+hit(4,101000)])});
+  assert(!result.error,result.error);
+  assert.equal(result.tracks[0][0].frame,3);
+  assert.equal(result.mappings[0].frame,3);
+  // A cold-start snapshot with only two of three correspondences cannot
+  // publish targets. The third match reconstructs all three from offsets.
+  const cold=fs.readFileSync('build/tests/map/cold.txt','utf8')+
+    '102000000000 D light_ray id=2 t=100 o=0,0,0 d=.4472135955,0,.894427191 radius=.01\n';
+  const third=cold.match(/^.* D light_source id=2 .*$/m)[0].replace('id=2 p=1,0,2','id=3 p=0,1,2');
+  vm.runInNewContext(worker+'\nreconstruct();',{self,TextDecoder});
+  await self.onmessage({data:new Blob([cold+frame(1,102050)+third+'\n'+frame(2,102100)])});
+  assert(!result.error,result.error);
+  assert.equal(result.manual[0].fit,null);
+  assert.equal(result.manual[0].stations.length,0);
+  const recovered=result.manual.at(-1);
+  assert.equal(recovered.frame,1);
+  assert.equal(recovered.stations.length,3);
+  assert(Math.abs(recovered.fit.offset[0]-.03)<1e-9 && Math.abs(recovered.fit.offset[1]-.01)<1e-9);
+  vm.runInNewContext(worker+'\nreconstruct();',{self,TextDecoder});
   // The initial source has moved 1 cm since the saved pin. Later diagnostic
   // output claims a giant jump, but no input to the solver justifies it.
   let text=fixture.replace('light_source id=1 p=-1,0,2','light_source id=1 p=-1,0.01,2');
@@ -49,6 +77,7 @@ async function run() {
   await self.onmessage({data:new Blob([text])});
   assert(!result.error,result.error);
   const state=i=>result.manual.findLast(m=>m.frame<=i);
+  assert.equal(result.tracks[0][0].confidence,80/101);
   assert(Math.abs(state(0).fit.offset[1])<1e-9);
   assert.deepEqual(state(1),state(0));
   assert.deepEqual(state(2).stations.map(s=>s.light+1),[3,1]);
