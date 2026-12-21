@@ -194,7 +194,7 @@ scoring treat 3 cm along the axis like 1 cm across it. **Manual** shows recomput
 their distance (Δ) to each estimate and the rigid target before smoothing. Like `--cal-results`, the viewer
 starts from any initial pins and uses each successful controller fit once. It follows fitted station positions and
 recalculates offsets on reassignment, ignoring the driver's subsequent per-station and transform diagnostics.
-New lights must be at least 0.5 m from the headset. Each matching pass rescores the saved station pose
+New lights must be at least 1 m from the headset at discovery. Each matching pass rescores the saved station pose
 using current light positions, directions and confidence. Distinct reconstructed lights can compete even
 when close together. A 12 cm error across the light axis or 36 cm along it halves that station's support.
 The score discounts incomplete layouts and rejects matches whose station and light face opposite hemispheres.

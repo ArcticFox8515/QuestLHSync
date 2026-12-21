@@ -5,6 +5,19 @@
 #include <fstream>
 
 static void Reconstruct() {
+  // qlhs-20261220-233628: nearby clutter can persist for well over five seconds.
+  // Even at the ends of this sweep the nearer source is under one metre away.
+  for (double z : {.99,1.01}) {
+    LightMap scene;
+    for (int i=0; i<14; ++i) {
+      V3 o{.04*((i%7)-3),0,0}, d=V3{0,0,z}-o;
+      LightMap::Exposure e{double(i),2,o,{},true};
+      e.rays.push_back(std::make_shared<LightMap::Ray>(LightMap::Ray{o,d*(1/norm(d)),.008,.2,false}));
+      scene.Observe(e);
+    }
+    if (z<1) assert(scene.lights.empty());
+    else assert(scene.lights.size()==1 && scene.lights.front().Confirmed());
+  }
   LightMap map;
   LightMap::Layout layout{{"A", {{-1, 0, -2}, {0, 0, 1}}}, {"B", {{1, 0, -2}, {0, 0, 1}}}};
   for (int i = 0; i < 40; ++i) {
@@ -345,6 +358,69 @@ static void ColdStart() {
   assert(!cleared.GetCal().total);
 }
 
+// qlhs-20261220-233628: six snapshot rays per track. Starting at #18
+// downweights the longer baseline of #3 and fails the joint support test.
+static void DepthMerge() {
+  const std::string tail=" normal=-1,0,0 radius=.01 sigma=.01 rms=.3 confidence=";
+  const std::string history=" absence=0 hits=6 misses=1 last=99 refit=99 dirty=0 first=90";
+  const std::vector<std::string> records{
+    "D light_map count=2 next=19",
+    "D light_source id=3 p=1.498964,.648268,.777649"+tail+".65"+history,
+    "D light_ray id=3 t=90 o=.162504,.0895344,-.0728037 d=.7964286,.3345433,.5037682 radius=.004865",
+    "D light_ray id=3 t=91 o=.0850565,.0915975,-.0563913 d=.8182163,.3191668,.4781784 radius=.0042132",
+    "D light_ray id=3 t=92 o=.0349647,.0892854,-.0471588 d=.8272132,.3143532,.4657257 radius=.0024325",
+    "D light_ray id=3 t=93 o=-.0010203,.0900309,-.0458254 d=.8324314,.3093602,.4597327 radius=.0034401",
+    "D light_ray id=3 t=94 o=-.0387299,.0929647,-.0518656 d=.8367745,.300057,.4580112 radius=.0064358",
+    "D light_ray id=3 t=95 o=.5075482,.055645,.0244516 d=.7252463,.4238653,.5425458 radius=.0064285",
+    "D light_source id=18 p=1.242767,.434451,.789212"+tail+".81"+history,
+    "D light_ray id=18 t=94 o=-.065093,-.8378299,.8725588 d=.7156865,.696956,-.0452236 radius=.0064358",
+    "D light_ray id=18 t=95 o=-.2226905,-.9111124,.7568469 d=.7368229,.6756599,.0239958 radius=.0059584",
+    "D light_ray id=18 t=96 o=-.235445,-.9362436,.7258068 d=.7288686,.6838599,.0329586 radius=.004865",
+    "D light_ray id=18 t=97 o=-.2276611,-.8554967,.8003767 d=.7517294,.6594711,-.0008864 radius=.004865",
+    "D light_ray id=18 t=98 o=-.0664667,-.8678073,.8136135 d=.7082992,.7058143,-.0117627 radius=.004865",
+    "D light_ray id=18 t=99 o=-.0284363,-.8549257,.8629905 d=.7023174,.7106444,-.0416505 radius=.004865"};
+  SyncConfig cfg;
+  cfg.dir="build/tests/map";
+  Sync sync(cfg,[](auto){});
+  assert(sync.RestoreStart(records)==(int)records.size());
+  for (bool separate : {false,true}) {
+    LightMap map=sync.Scene();
+    if (separate) {
+      map.lights[0].distinct.insert(18);
+      map.lights[1].distinct.insert(3);
+    }
+    map.Observe({100,2,{},{},true});
+    assert(map.lights.size()==(separate ? 2 : 1));
+    if (!separate) {
+      assert(map.Find(3)->hits==12 && map.Find(3)->misses==2);
+      assert(norm(map.Find(3)->p-sync.Scene().Find(3)->p)<.1);
+    }
+  }
+  std::ofstream file("build/tests/map/depth.txt");
+  for (auto &s : records) file << "100000000000 " << s << '\n';
+  // The discarded depth is over 15 cm away, but the merged source fits
+  // the saved pose. Keep the pose and transfer both references to #3.
+  const std::vector<std::string> layout{
+    "D light_source id=1 p=-1,0,2"+tail+".8"+history,
+    "D light_station serial=A id=1 p=-1,0,2 axis=-1,0,0",
+    "D light_station serial=B id=18 p=1.48,.65,.78 axis=-1,0,0",
+    "D light_fit score=.3 a=1 b=18 yaw=0 offset=0,0,0"};
+  assert(sync.RestoreStart(layout)==(int)layout.size());
+  for (auto &s : layout) file << "100000000000 " << s << '\n';
+  for (bool facing : {true,false}) {
+    LightMap map=sync.Scene();
+    if (!facing) map.best.layout.at("B").axis={1,0,0};
+    auto stations=map.best.layout;
+    map.Observe({100,2,{},{},true});
+    assert(map.best.b==3 && map.best.ids.at("B")==3);
+    // Isolate retention: fresh proposals must fall below the score floor.
+    for (auto &l : map.lights) l.hitScore=.01;
+    map.Match(stations);
+    if (facing) assert(map.best.b==3 && map.best.ids.at("B")==3);
+    else assert(!map.best.score);
+  }
+}
+
 int main() {
   Reconstruct();
   ManualHandoff();
@@ -353,6 +429,7 @@ int main() {
   cfg.dir = "build/tests/map";
   std::filesystem::create_directories(cfg.dir);
   StationScores();
+  DepthMerge();
   ColdStart();
   auto log = [](const std::string &) {};
   Sync sync(cfg, log);

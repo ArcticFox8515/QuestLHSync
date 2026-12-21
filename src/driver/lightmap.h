@@ -99,6 +99,7 @@ class LightMap {
 
  private:
   static constexpr double deg = 1 / kDeg, noise = .25 * deg;
+  static constexpr double minDiscoveryDistance = 1.0;  // metres from the headset
   Samples pool;
   uint32_t seed = 42, cursor = 0;
   uint64_t frame = 0;
@@ -180,12 +181,19 @@ class LightMap {
     Samples s = a.samples;
     for (auto &r : b.samples)
       if (Nearby(s, *r) < 0) s.push_back(r);
-    if (!Estimate(s, a.confidence > b.confidence ? a.p : b.p, out)) return false;
-    for (auto f : {&a, &b}) {
-      int n = 0;
-      for (auto &r : f->samples) n += Association(out, *r) <= 1 || Error(out.p, *r) < Gate(*r);
-      if (n < .8 * f->samples.size()) return false;
-    }
+    // Residual weighting can suppress the rays that correct a bad depth.
+    // Retry from the other track, with the same support required from each.
+    auto explainsBoth = [&](V3 seed) {
+      if (!Estimate(s, seed, out)) return false;
+      for (auto f : {&a, &b}) {
+        int n = 0;
+        for (auto &r : f->samples) n += Association(out, *r) <= 1 || Error(out.p, *r) < Gate(*r);
+        if (n < .8 * f->samples.size()) return false;
+      }
+      return true;
+    };
+    bool preferA = a.confidence > b.confidence;
+    if (!explainsBoth(preferA ? a.p : b.p) && !explainsBoth(preferA ? b.p : a.p)) return false;
     Trim(out.samples);
     return true;
   }
@@ -212,7 +220,7 @@ class LightMap {
         if (Error(p, *x) < Sq(.85 * deg)) s.push_back(x);
       Fit f;
       if (s.size() <= score || s.size() < 6 || !Estimate(s, p, f) || Error(f.p, *r) > Sq(.85 * deg) ||
-          norm(f.p - head) < .5)
+          norm(f.p - head) < minDiscoveryDistance)
         continue;
       double value = f.samples.size() / (1 + f.rms);
       if (value > score) {
@@ -235,7 +243,7 @@ class LightMap {
     if (novel < 4 || won.size() < 6) return nullptr;
     Trim(won);
     Light candidate;
-    if (!Estimate(won, bestFit.p, candidate) || norm(candidate.p - head) < .5) return nullptr;
+    if (!Estimate(won, bestFit.p, candidate) || norm(candidate.p - head) < minDiscoveryDistance) return nullptr;
     std::set<Sample> taken(candidate.samples.begin(), candidate.samples.end());
     if (!taken.count(r)) return nullptr;
     std::map<Light *, Fit> changes;
@@ -290,9 +298,19 @@ class LightMap {
     const Light &old = lights[i];
     for (auto &l : lights)
       if (l.distinct.erase(old.id) && successor) l.distinct.insert(successor);
-    // Keep the last geometry until Match has tried a zero-motion handoff.
+    // A depth correction can exceed the proximity limit for an unrelated
+    // replacement. Carry the known successor through normal pose validation.
+    bool available = successor && std::none_of(best.ids.begin(), best.ids.end(),
+                                               [&](const auto &kv) { return kv.second == successor; });
     for (auto &[key, id] : best.ids)
-      if (id == old.id) retired[id] = {old.p, old.normal};
+      if (id == old.id) {
+        if (!available) retired[id] = {old.p, old.normal};
+        else {
+          if (best.a == id) best.a = successor;
+          if (best.b == id) best.b = successor;
+          id = successor;
+        }
+      }
     lights.erase(lights.begin() + i);
   }
   std::map<int, Station> retired;

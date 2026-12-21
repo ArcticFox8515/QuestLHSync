@@ -35,6 +35,32 @@ async function run() {
   assert(high.score>low.score && Math.abs(low.score-.62608)<1e-4 && Math.abs(high.score-.64202)<1e-4);
   vm.runInNewContext(worker+'\nreconstruct();',{self,TextDecoder});
   const frame=(seq,t)=>`${t}000000 P 0 1 0 0 0 0 1 0 0 0 0 1 0\n${t}000000 D frame cam=2 seq=${seq} pose_t=${t/1000} blobs=0\n`;
+  // Same near/far sweep as native Reconstruct().
+  for(const z of [.99,1.01]) {
+    vm.runInNewContext(worker+'\nreconstruct();',{self,TextDecoder});
+    let text='';
+    for(let i=0;i<14;i++) {
+      const x=.04*(i%7-3), d=Math.hypot(x,z), t=(100+i)*1000;
+      text+=frame(i,t).replace('1 0 0 0',`1 0 0 ${x}`).replace('blobs=0','blobs=1')+
+        `${t}000000 D observation cam=2 seq=${i} world=1 ray_valid=1 speed_deg_s=0 x10=100 y10=100 npx=4 O=${x},0,0 D=${-x/d},0,${z/d}\n`;
+    }
+    await self.onmessage({data:new Blob([text])});
+    assert(!result.error,result.error);
+    assert.equal(result.tracks.length,z<1?0:1);
+    if(z>1) assert(result.tracks[0].length>0);
+  }
+  const depth=fs.readFileSync('build/tests/map/depth.txt','utf8');
+  for(const separate of [false,true]) {
+    vm.runInNewContext(worker+'\nreconstruct();',{self,TextDecoder});
+    const text=separate?depth.replace('100000000000 D light_source id=18',
+      '100000000000 D light_distinct id=3 other=18\n$&')+'100000000000 D light_distinct id=18 other=3\n':depth;
+    await self.onmessage({data:new Blob([text+frame(1,100050)])});
+    assert(!result.error,result.error);
+    assert.equal(result.tracks[17].at(-1).confidence>0,separate);
+    assert(result.tracks[2].at(-1).p[0]>1.4);
+    if(!separate) assert.equal(result.mappings.at(-1).stations.find(s=>s.serial==='B').light,2);
+  }
+  vm.runInNewContext(worker+'\nreconstruct();',{self,TextDecoder});
   // Restore an unpublished candidate. Silence past the threshold cannot
   // promote it; the next matching blob at exactly five seconds can.
   const pending=fs.readFileSync('build/tests/map/faded.txt','utf8')

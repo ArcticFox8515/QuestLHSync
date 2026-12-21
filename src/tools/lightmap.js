@@ -8,6 +8,7 @@ function reconstruct() {
   const unit = a => { const n=norm(a)||1; return [a[0]/n,a[1]/n,a[2]/n]; };
   const cross = (a,b) => [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
   const deg = Math.PI/180, rayNoise=.25*deg;
+  const minDiscoveryDistance=1; // metres from the headset
   const frames=[], tracks=[], live=[], pool=[];
   const layouts=[], manual=[], calibrations=[], mappings=[];
   let pins=[], calibrationIndex=0, lastLayout;
@@ -104,7 +105,7 @@ function reconstruct() {
     if(won.length<6) return null;
     const samples=won.sort((a,b)=>a.t-b.t).slice(-128);
     const candidate=fit(samples,best.p);
-    if(!candidate || !candidate.samples.includes(r) || norm(sub(candidate.p,headPosition))<.5) return null;
+    if(!candidate || !candidate.samples.includes(r) || norm(sub(candidate.p,headPosition))<minDiscoveryDistance) return null;
     if(live.some(l=>norm(sub(l.p,candidate.p))<.05+Math.min(.15,l.sigma+candidate.sigma))) return null;
 
     const transferred=new Set(candidate.samples);
@@ -145,7 +146,7 @@ function reconstruct() {
       for(const x of pool) if(error(p,x)<(.85*deg)**2) support.push(x);
       if(support.length<=score || support.length<6) continue;
       const result=fit(support,p);
-      if(!result || error(result.p,r)>(.85*deg)**2 || norm(sub(result.p,headPosition))<.5) continue;
+      if(!result || error(result.p,r)>(.85*deg)**2 || norm(sub(result.p,headPosition))<minDiscoveryDistance) continue;
       const s=result.samples.length/(1+result.rms);
       if(s>score) { best=result; score=s; }
     }
@@ -183,10 +184,15 @@ function reconstruct() {
     if(norm(sub(a.p,b.p))>.35) return null;
     const samples=a.samples.slice();
     for(const r of b.samples) if(nearby(samples,r)<0) samples.push(r);
-    const result=fit(samples,a.confidence>b.confidence?a.p:b.p);
-    if(!result) return null;
-    const consistent=l=>l.samples.filter(r=>association(result,r)<=1 || error(result.p,r)<tolerance(r)**2).length>=.8*l.samples.length;
-    return consistent(a) && consistent(b) ? result : null;
+    // Residual weighting depends on the initial depth. Try both seeds before
+    // rejecting a pair, without relaxing the support required from either.
+    for(const seed of a.confidence>b.confidence?[a.p,b.p]:[b.p,a.p]) {
+      const result=fit(samples,seed);
+      if(!result) continue;
+      const consistent=l=>l.samples.filter(r=>association(result,r)<=1 || error(result.p,r)<tolerance(r)**2).length>=.8*l.samples.length;
+      if(consistent(a) && consistent(b)) return result;
+    }
+    return null;
   }
   function merge() {
     for(let i=live.length-1;i>=0;i--) for(let j=0;j<i;j++) {
@@ -204,7 +210,7 @@ function reconstruct() {
       a.hits+=b.hits; a.misses+=b.misses;
       for(const [cam,v] of b.views) if(!a.views.has(cam)) a.views.set(cam,v);
       for(const l of live) if(l.distinct.delete(b.id)) { l.distinct.add(a.id); a.distinct.add(l.id); }
-      tracks[b.id].push({frame:frames.length,confidence:0});
+      tracks[b.id].push({frame:frames.length,confidence:0,successor:a.id});
       live.splice(i,1); save(a); break;
     }
   }
@@ -369,12 +375,21 @@ function reconstruct() {
     const stations=[];
     for(const s of pair.stations) {
       if(s.light===null) { stations.push(s); continue; }
-      const old=live.find(l=>l.id===s.light);
+      // A merge can correct depth by more than the proximity limit below.
+      // Validate the actual successor against the saved station pose first.
+      let id=s.light;
+      while(tracks[id].at(-1)?.successor!==undefined) id=tracks[id].at(-1).successor;
+      const old=id===s.light || !used.has(id) ? live.find(l=>l.id===id) : null;
       if(old) {
         if(!confirmed(old)) return null;
         if(distance2(s.p,old)>.2**2 || (s.axis && dot(s.axis,old.normal)<=0)) return null;
         sum+=support(s.p,s.axis,old);
-        stations.push(s); continue;
+        if(id!==s.light) {
+          changed=true;
+          used.add(id);
+          stations.push(stationMatch(s.serial,s.p,s.axis,old));
+        } else stations.push(s);
+        continue;
       }
       const last=tracks[s.light].findLast(sample=>sample.p);
       let replacement, best=.08;
